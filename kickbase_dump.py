@@ -2,18 +2,19 @@
 """
 Kickbase RAW DATA DUMP.
 
-Philosophy: this script is deliberately dumb. It does NOT analyse anything.
-It logs into Kickbase, pulls every endpoint that returns useful data, and
-publishes the raw JSON to a public data repo. All interpretation happens
-later, in the Cowork briefing session, which reads these files and does the
-actual thinking (market analysis, lineup checks, news cross-referencing).
+Philosophy: this script does NOT analyse anything. It logs into Kickbase,
+pulls every endpoint that carries useful signal, strips the noise, and
+publishes compact JSON to a secret gist. All interpretation happens later,
+in the Cowork briefing session.
 
-That split means the analysis can get smarter every day without ever
-touching this code again.
+"Raw" here means un-interpreted, not un-filtered: image URLs, duplicate
+nesting and long historical tails get dropped so the files stay small
+enough to actually be read back. Every number that could inform a decision
+is kept.
 
 Required secrets:
   KICKBASE_EMAIL, KICKBASE_PASSWORD, KICKBASE_LEAGUE_NAME
-  GIST_ID     - the secret gist that carries the data files
+  GIST_ID     - secret gist that carries the data files
   GIST_TOKEN  - GitHub token with 'gist' scope
 """
 
@@ -27,9 +28,71 @@ import requests
 BASE = "https://api.kickbase.com/v4"
 TIMEOUT = 25
 
+# Image/asset fields — pure bytes, zero decision value.
+NOISE_KEYS = {
+    "pim", "uim", "tim", "lim", "cpim", "f", "im", "fb",
+    "profile", "profileBig", "teamCover", "cover",
+}
+
+MV_HISTORY_DAYS = 21   # enough to see a trend, not a novel
+PERF_MATCHDAYS = 6     # recent form
+
 session = requests.Session()
 _probe_log = []
 
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+def scalars(d):
+    """Keep only flat, meaningful values from a dict."""
+    if not isinstance(d, dict):
+        return {}
+    return {
+        k: v for k, v in d.items()
+        if not isinstance(v, (dict, list)) and k not in NOISE_KEYS
+    }
+
+
+def find_longest_list(obj, _depth=0):
+    """Locate the main data array in a response of unknown shape."""
+    if _depth > 6:
+        return None
+    best = None
+    if isinstance(obj, list):
+        best = obj
+        # A list can still wrap a longer series (e.g. seasons -> matchdays).
+        for item in obj:
+            cand = find_longest_list(item, _depth + 1)
+            if cand is not None and len(cand) > len(best):
+                best = cand
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            cand = find_longest_list(v, _depth + 1)
+            if cand is not None and (best is None or len(cand) > len(best)):
+                best = cand
+    return best
+
+
+def tail_series(payload, n):
+    """Last n entries of whatever time series this response carries,
+    reduced to flat values."""
+    series = find_longest_list(payload)
+    if not series:
+        return None
+    out = []
+    for item in series[-n:]:
+        if isinstance(item, dict):
+            out.append(scalars(item))
+        elif not isinstance(item, list):
+            out.append(item)
+    return out or None
+
+
+# --------------------------------------------------------------------------
+# api
+# --------------------------------------------------------------------------
 
 def login(email, password):
     r = session.post(
@@ -45,33 +108,26 @@ def login(email, password):
     if not token:
         sys.exit(f"Kein Token, Keys: {list(data.keys())}")
     session.headers.update({"Authorization": f"Bearer {token}"})
-    user = data.get("user") or {}
-    return user
+    return scalars(data.get("user") or {})
 
 
 def try_get(path, note=""):
-    """GET an endpoint. Never raises — records what happened and returns
-    the parsed body or None. This is what lets us probe broadly."""
+    """GET without raising. Records the outcome so we learn what exists."""
     try:
         r = session.get(f"{BASE}{path}", timeout=TIMEOUT)
     except Exception as e:
-        _probe_log.append({"path": path, "status": "EXC", "error": str(e)[:200], "note": note})
+        _probe_log.append({"path": path, "status": "EXC", "note": note})
         return None
-    entry = {"path": path, "status": r.status_code, "note": note}
-    if r.status_code == 200:
-        try:
-            body = r.json()
-            entry["ok"] = True
-            _probe_log.append(entry)
-            return body
-        except Exception:
-            entry["ok"] = False
-            entry["error"] = "no json"
-            _probe_log.append(entry)
-            return None
-    entry["ok"] = False
+    ok = r.status_code == 200
+    entry = {"path": path, "status": r.status_code, "ok": ok, "note": note}
     _probe_log.append(entry)
-    return None
+    if not ok:
+        return None
+    try:
+        return r.json()
+    except Exception:
+        entry["ok"] = False
+        return None
 
 
 def find_league(name_query):
@@ -85,142 +141,155 @@ def find_league(name_query):
     sys.exit(f"Keine Liga passend zu '{name_query}'. Verfügbar: {avail}")
 
 
-def collect(league_entry, me_user):
-    lid = league_entry["i"]
-    out = {
-        "fetched_at": datetime.now(timezone.utc).isoformat(),
-        "league_selection_entry": league_entry,
-        "me_user": me_user,
-    }
+# --------------------------------------------------------------------------
+# per-player enrichment
+# --------------------------------------------------------------------------
 
-    # --- core league state ---
-    out["me"] = try_get(f"/leagues/{lid}/me", "own status")
-    out["overview"] = try_get(f"/leagues/{lid}/overview", "league overview")
-    out["ranking"] = try_get(f"/leagues/{lid}/ranking", "table")
-    out["market"] = try_get(f"/leagues/{lid}/market", "transfer market")
-    out["squad"] = try_get(f"/leagues/{lid}/squad", "own squad")
+def enrich_player(lid, pid, base_fields):
+    """Base entry + detail + recent market value trend + recent form."""
+    rec = dict(base_fields)
 
-    # --- activity / transfers, tried across plausible names ---
-    for path, note in [
-        (f"/leagues/{lid}/activitiesFeed", "activity feed"),
-        (f"/leagues/{lid}/activities", "activity feed alt"),
-        (f"/leagues/{lid}/feed", "feed alt"),
-    ]:
-        data = try_get(path, note)
-        if data:
-            out["activity"] = data
-            break
+    detail = try_get(f"/leagues/{lid}/players/{pid}", "detail")
+    if detail:
+        flat = scalars(detail)
+        for k, v in flat.items():
+            rec.setdefault(k, v)
 
-    # --- lineup / matchday context ---
-    for path, note in [
-        (f"/leagues/{lid}/lineup", "lineup"),
-        (f"/leagues/{lid}/teamcenter", "teamcenter"),
-        (f"/leagues/{lid}/matchdays", "league matchdays"),
-    ]:
-        data = try_get(path, note)
-        if data:
-            out.setdefault("lineup_context", {})[note] = data
+    hist = try_get(f"/leagues/{lid}/players/{pid}/marketvalue/92", "mv history")
+    if hist:
+        series = tail_series(hist, MV_HISTORY_DAYS)
+        if series:
+            rec["mv_history"] = series
 
-    # --- competition-wide context (fixtures, best players) ---
-    cpi = league_entry.get("cpi", "1")
-    for path, note in [
-        (f"/competitions/{cpi}/matchdays", "fixtures"),
-        (f"/competitions/{cpi}/table", "bundesliga table"),
-        (f"/competitions/{cpi}/players", "all players"),
-        (f"/competitions/{cpi}/teams", "teams"),
-    ]:
-        data = try_get(path, note)
-        if data:
-            out.setdefault("competition", {})[note] = data
+    perf = try_get(f"/leagues/{lid}/players/{pid}/performance", "performance")
+    if perf:
+        series = tail_series(perf, PERF_MATCHDAYS)
+        if series:
+            rec["recent_form"] = series
 
-    # --- rivals: squad + profile for every league member ---
-    rivals = {}
-    users = (out.get("ranking") or {}).get("us", []) or []
-    for u in users:
-        uid = u.get("i")
-        if not uid:
-            continue
-        rec = {"ranking_row": u}
-        for path, note in [
-            (f"/leagues/{lid}/managers/{uid}/squad", "rival squad"),
-            (f"/leagues/{lid}/users/{uid}/squad", "rival squad alt"),
-        ]:
-            data = try_get(path, f"{note} {uid}")
-            if data:
-                rec["squad"] = data
-                break
-        for path, note in [
-            (f"/leagues/{lid}/managers/{uid}/dashboard", "rival dashboard"),
-            (f"/leagues/{lid}/managers/{uid}/performance", "rival performance"),
-        ]:
-            data = try_get(path, f"{note} {uid}")
-            if data:
-                rec[note] = data
-                break
-        rivals[uid] = rec
-    out["rivals"] = rivals
+    return rec
 
-    # --- per-player detail + market value history ---
-    # Covers every player currently on the market and in our own squad,
-    # so the briefing can judge form, price trend and starting probability.
-    pids = set()
-    for p in (out.get("market") or {}).get("it", []) or []:
-        if p.get("i"):
-            pids.add(str(p["i"]))
-    for p in (out.get("squad") or {}).get("it", []) or []:
-        if p.get("i"):
-            pids.add(str(p["i"]))
 
-    players = {}
-    for pid in sorted(pids):
-        rec = {}
-        for path, note in [
-            (f"/leagues/{lid}/players/{pid}", "player detail"),
-            (f"/competitions/{cpi}/players/{pid}", "player detail alt"),
-        ]:
-            data = try_get(path, f"{note} {pid}")
-            if data:
-                rec["detail"] = data
-                break
-        for path, note in [
-            (f"/leagues/{lid}/players/{pid}/marketvalue/92", "mv history 92d"),
-            (f"/competitions/{cpi}/players/{pid}/marketvalue/92", "mv history alt"),
-        ]:
-            data = try_get(path, f"{note} {pid}")
-            if data:
-                rec["marketvalue_history"] = data
-                break
-        for path, note in [
-            (f"/leagues/{lid}/players/{pid}/performance", "player performance"),
-            (f"/competitions/{cpi}/players/{pid}/performance", "player performance alt"),
-        ]:
-            data = try_get(path, f"{note} {pid}")
-            if data:
-                rec["performance"] = data
-                break
-        if rec:
-            players[pid] = rec
-    out["players"] = players
-
-    out["_probe_log"] = _probe_log
+def player_base(p, include_market_fields=False):
+    """Flatten a market/squad entry, keeping the owner's name."""
+    out = scalars(p)
+    owner = p.get("u")
+    if isinstance(owner, dict):
+        out["owner_id"] = owner.get("i")
+        out["owner_name"] = owner.get("n")
     return out
 
 
-def push_gist(gist_id, token, files_dict):
-    """Write all data files into the (secret) gist in a single PATCH."""
-    payload = {
-        "files": {
-            name: {"content": content} for name, content in files_dict.items()
-        }
+# --------------------------------------------------------------------------
+# collection
+# --------------------------------------------------------------------------
+
+def collect(league_entry, me_user):
+    lid = league_entry["i"]
+    cpi = league_entry.get("cpi", "1")
+    stamp = datetime.now(timezone.utc).isoformat()
+
+    # ---- league level ----
+    league = {
+        "fetched_at": stamp,
+        "league": scalars(league_entry),
+        "me_user": me_user,
+        "me": scalars(try_get(f"/leagues/{lid}/me", "own status") or {}),
+        "overview": scalars(try_get(f"/leagues/{lid}/overview", "overview") or {}),
     }
+
+    ranking = try_get(f"/leagues/{lid}/ranking", "table")
+    if ranking:
+        league["ranking"] = [
+            {**scalars(u), "matchday_points": u.get("lp")}
+            for u in (ranking.get("us") or [])
+        ]
+
+    activity = try_get(f"/leagues/{lid}/activitiesFeed", "activity feed")
+    if activity:
+        items = find_longest_list(activity) or []
+        league["activity_recent"] = [scalars(i) for i in items[:40]]
+
+    lineup = try_get(f"/leagues/{lid}/lineup", "lineup")
+    if lineup:
+        league["lineup"] = scalars(lineup)
+        lu_players = find_longest_list(lineup) or []
+        league["lineup_players"] = [scalars(p) for p in lu_players[:20]]
+
+    fixtures = try_get(f"/competitions/{cpi}/matchdays", "fixtures")
+    if fixtures:
+        days = find_longest_list(fixtures) or []
+        # Only the matchdays around now matter for a daily briefing.
+        league["matchdays"] = [scalars(d) for d in days[:3]]
+
+    bl_table = try_get(f"/competitions/{cpi}/table", "bundesliga table")
+    if bl_table:
+        rows = find_longest_list(bl_table) or []
+        league["bundesliga_table"] = [scalars(t) for t in rows]
+
+    # Full player pool is ~500 entries — keep only the elite as a reference
+    # point for "what does a top score even look like this season".
+    pool = try_get(f"/competitions/{cpi}/players", "all players")
+    if pool:
+        entries = find_longest_list(pool) or []
+        flat = [scalars(p) for p in entries]
+        flat = [p for p in flat if isinstance(p.get("ap"), (int, float))]
+        flat.sort(key=lambda p: p.get("ap", 0), reverse=True)
+        league["top_players_reference"] = flat[:30]
+
+    # ---- market (with per-player enrichment) ----
+    market_raw = try_get(f"/leagues/{lid}/market", "market") or {}
+    market_players = []
+    for p in (market_raw.get("it") or []):
+        pid = p.get("i")
+        base = player_base(p, include_market_fields=True)
+        market_players.append(enrich_player(lid, pid, base) if pid else base)
+    market = {
+        "fetched_at": stamp,
+        "market_closed": market_raw.get("c"),
+        "players": market_players,
+    }
+
+    # ---- own squad (with per-player enrichment) ----
+    squad_raw = try_get(f"/leagues/{lid}/squad", "own squad") or {}
+    squad_players = []
+    for p in (squad_raw.get("it") or []):
+        pid = p.get("i")
+        base = player_base(p)
+        squad_players.append(enrich_player(lid, pid, base) if pid else base)
+    squad = {"fetched_at": stamp, "players": squad_players}
+
+    # ---- rivals (squad composition only, no deep history) ----
+    rivals = []
+    for u in (ranking or {}).get("us", []) or []:
+        uid = u.get("i")
+        if not uid:
+            continue
+        rec = {"user_id": uid, "name": u.get("n"), "ranking": scalars(u)}
+        rsquad = try_get(f"/leagues/{lid}/managers/{uid}/squad", "rival squad")
+        if rsquad:
+            rec["squad"] = [scalars(p) for p in (find_longest_list(rsquad) or [])]
+        dash = try_get(f"/leagues/{lid}/managers/{uid}/dashboard", "rival dashboard")
+        if dash:
+            rec["dashboard"] = scalars(dash)
+        rivals.append(rec)
+
+    return league, market, squad, {"fetched_at": stamp, "rivals": rivals}
+
+
+# --------------------------------------------------------------------------
+# output
+# --------------------------------------------------------------------------
+
+def push_gist(gist_id, token, files_dict):
     r = requests.patch(
         f"https://api.github.com/gists/{gist_id}",
-        json=payload,
+        json={"files": {n: {"content": c} for n, c in files_dict.items()}},
         headers={
             "Authorization": f"Bearer {token}",
             "Accept": "application/vnd.github+json",
         },
-        timeout=TIMEOUT,
+        timeout=60,
     )
     if r.status_code == 200:
         return True, None
@@ -236,65 +305,47 @@ def main():
 
     me_user = login(email, password)
     league_entry = find_league(league_name)
-    data = collect(league_entry, me_user)
+    league, market, squad, rivals = collect(league_entry, me_user)
 
-    # Split into a few files so each stays comfortably readable.
-    files = {
-        "league.json": {
-            "fetched_at": data["fetched_at"],
-            "league_selection_entry": data["league_selection_entry"],
-            "me_user": data["me_user"],
-            "me": data.get("me"),
-            "overview": data.get("overview"),
-            "ranking": data.get("ranking"),
-            "activity": data.get("activity"),
-            "lineup_context": data.get("lineup_context"),
-            "competition": data.get("competition"),
-        },
-        "market.json": {
-            "fetched_at": data["fetched_at"],
-            "market": data.get("market"),
-        },
-        "squad.json": {
-            "fetched_at": data["fetched_at"],
-            "squad": data.get("squad"),
-        },
-        "rivals.json": {
-            "fetched_at": data["fetched_at"],
-            "rivals": data.get("rivals"),
-        },
-        "players.json": {
-            "fetched_at": data["fetched_at"],
-            "players": data.get("players"),
-        },
-        "probe.json": {
-            "fetched_at": data["fetched_at"],
-            "probe_log": data.get("_probe_log"),
-        },
+    failed = [e for e in _probe_log if not e.get("ok")]
+    probe = {
+        "fetched_at": league["fetched_at"],
+        "endpoints_ok": len(_probe_log) - len(failed),
+        "failed": [{"path": e["path"], "status": e["status"]} for e in failed][:40],
     }
 
-    print("=== PROBE SUMMARY ===")
-    for e in _probe_log:
-        if e.get("ok"):
-            print(f"  OK   {e['path']}")
-    print("  --- failed ---")
-    for e in _probe_log:
-        if not e.get("ok"):
-            print(f"  {e['status']:>4} {e['path']}")
+    files = {
+        "league.json": league,
+        "market.json": market,
+        "squad.json": squad,
+        "rivals.json": rivals,
+        "probe.json": probe,
+    }
+
+    print("=== ENDPOINTS ===")
+    print(f"  {probe['endpoints_ok']} OK, {len(failed)} fehlgeschlagen")
+    for e in failed[:15]:
+        print(f"  {e['status']} {e['path']}")
+
+    print("\n=== DATEIGROESSEN ===")
+    rendered = {}
+    total = 0
+    for name, payload in files.items():
+        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        rendered[name] = content
+        total += len(content)
+        flag = "  <-- ZU GROSS" if len(content) > 200_000 else ""
+        print(f"  {name}: {len(content):>8} Zeichen{flag}")
+    print(f"  gesamt:      {total} Zeichen")
+    print(f"  Marktspieler: {len(market['players'])}, Kader: {len(squad['players'])}, "
+          f"Rivalen: {len(rivals['rivals'])}")
 
     if not gist_id or not gist_token:
         print("\n(GIST_ID/GIST_TOKEN nicht gesetzt - nichts hochgeladen)")
         return
 
-    print("\n=== UPLOAD ===")
-    rendered = {}
-    for name, payload in files.items():
-        content = json.dumps(payload, ensure_ascii=False, indent=1)
-        rendered[name] = content
-        print(f"  {name}: {len(content)} Zeichen")
-
     ok, err = push_gist(gist_id, gist_token, rendered)
-    print("  -> Gist aktualisiert" if ok else f"  -> FEHLER: {err}")
+    print("\n-> Gist aktualisiert" if ok else f"\n-> FEHLER: {err}")
 
 
 if __name__ == "__main__":
