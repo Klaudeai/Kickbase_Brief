@@ -35,7 +35,8 @@ NOISE_KEYS = {
 }
 
 MV_HISTORY_DAYS = 21   # enough to see a trend, not a novel
-PERF_MATCHDAYS = 6     # recent form
+PERF_MATCHDAYS = 5     # recent form
+FORM_KEYS_MAX = 6      # numeric fields kept per matchday
 
 session = requests.Session()
 _probe_log = []
@@ -87,6 +88,52 @@ def tail_series(payload, n):
             out.append(scalars(item))
         elif not isinstance(item, list):
             out.append(item)
+    return out or None
+
+
+def compact_mv_history(payload, n):
+    """Market value history as a bare number sequence.
+
+    Writing out 21 {date, value} objects per player costs ~1 KB each and
+    blows up the file; the trend only needs the ordered values plus the
+    first date, which the reader can index by day."""
+    series = tail_series(payload, n)
+    if not series:
+        return None
+    values, first_date = [], None
+    for entry in series:
+        if not isinstance(entry, dict):
+            continue
+        val = entry.get("mv")
+        if val is None:
+            val = next((v for v in entry.values() if isinstance(v, (int, float))), None)
+        if val is None:
+            continue
+        values.append(val)
+        if first_date is None:
+            first_date = entry.get("dt") or entry.get("d") or next(
+                (v for v in entry.values() if isinstance(v, str)), None
+            )
+    if not values:
+        return None
+    return {"from": first_date, "days": len(values), "values": values}
+
+
+def compact_form(payload, n):
+    """Recent matchdays, numeric fields only."""
+    series = tail_series(payload, n)
+    if not series:
+        return None
+    out = []
+    for entry in series:
+        if not isinstance(entry, dict):
+            continue
+        nums = {
+            k: v for k, v in entry.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+        if nums:
+            out.append(dict(list(nums.items())[:FORM_KEYS_MAX]))
     return out or None
 
 
@@ -157,15 +204,15 @@ def enrich_player(lid, pid, base_fields):
 
     hist = try_get(f"/leagues/{lid}/players/{pid}/marketvalue/92", "mv history")
     if hist:
-        series = tail_series(hist, MV_HISTORY_DAYS)
-        if series:
-            rec["mv_history"] = series
+        compact = compact_mv_history(hist, MV_HISTORY_DAYS)
+        if compact:
+            rec["mv_history"] = compact
 
     perf = try_get(f"/leagues/{lid}/players/{pid}/performance", "performance")
     if perf:
-        series = tail_series(perf, PERF_MATCHDAYS)
-        if series:
-            rec["recent_form"] = series
+        compact = compact_form(perf, PERF_MATCHDAYS)
+        if compact:
+            rec["recent_form"] = compact
 
     return rec
 
