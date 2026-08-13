@@ -331,6 +331,18 @@ def collect(league_entry, me_user):
         "overview": scalars(try_get(f"/leagues/{lid}/overview", "overview") or {}),
     }
 
+    # Fetched first: the tid -> club name map is needed by the activity feed
+    # and by every player row further down.
+    team_names = {}
+    comp_rank = try_get(f"/competitions/{cpi}/ranking", "competition ranking")
+    if comp_rank and isinstance(comp_rank.get("it"), list):
+        table_rows = [scalars(t) for t in comp_rank["it"]]
+        league["bundesliga_table"] = table_rows
+        for t in table_rows:
+            if t.get("tid") and t.get("tn"):
+                team_names[str(t["tid"])] = t["tn"]
+        league["team_names"] = team_names
+
     ranking = try_get(f"/leagues/{lid}/ranking", "table")
     if ranking:
         rows = [
@@ -361,49 +373,89 @@ def collect(league_entry, me_user):
     # Feed shape is known from the endpoint probe: {"af": [ {..,"data":{..}} ]}.
     # Access it explicitly — the "longest list" heuristic silently returned
     # the wrong list here and stripped every entry down to its timestamp.
-    activity = try_get(f"/leagues/{lid}/activitiesFeed?max=50", "activity feed")
+    # Type 15 carries the actual transfers: {"byr": buyer, "pn": player,
+    # "trp": price paid}. Pull a deep page so the buying patterns of every
+    # rival become visible, then separate the streams.
+    activity = try_get(f"/leagues/{lid}/activitiesFeed?max=200", "activity feed")
     if activity:
         items = activity.get("af")
         if not isinstance(items, list):
             items = find_longest_list(activity) or []
-        events = []
-        for entry in items[:50]:
+
+        transfers, mv_moves, other = [], [], []
+        for entry in items:
             if not isinstance(entry, dict):
                 continue
-            ev = {
-                "id": entry.get("i"),
-                "type": entry.get("t"),
-                "at": entry.get("dt"),
+            etype = entry.get("t")
+            payload = entry.get("data") if isinstance(entry.get("data"), dict) else {}
+            clean = {
+                k: v for k, v in payload.items()
+                if k not in NOISE_KEYS and not isinstance(v, (dict, list))
             }
-            payload = entry.get("data")
-            if isinstance(payload, dict):
-                ev["data"] = {
-                    k: v for k, v in payload.items()
-                    if k not in NOISE_KEYS and not isinstance(v, (dict, list))
-                }
-                if payload.get("fn") or payload.get("ln"):
-                    ev["player"] = " ".join(
-                        p for p in [str(payload.get("fn") or "").strip(),
-                                    str(payload.get("ln") or "").strip()] if p
-                    )
-            events.append(ev)
-        league["activity_recent"] = events
+            player = payload.get("pn") or " ".join(
+                p for p in [str(payload.get("fn") or "").strip(),
+                            str(payload.get("ln") or "").strip()] if p
+            ) or None
+
+            if etype == 15:
+                transfers.append({
+                    "at": entry.get("dt"),
+                    "player": player,
+                    "player_id": payload.get("pi"),
+                    "team": team_names.get(str(payload.get("tid"))),
+                    "buyer": payload.get("byr"),
+                    "seller": payload.get("slr") or payload.get("sen"),
+                    "price": payload.get("trp"),
+                    "raw": clean,
+                })
+            elif etype == 3:
+                mv_moves.append({
+                    "at": entry.get("dt"),
+                    "player": player,
+                    "player_id": payload.get("pi"),
+                    "market_value": payload.get("mv"),
+                })
+            else:
+                other.append({"at": entry.get("dt"), "type": etype, "data": clean})
+
+        league["activity_transfers"] = transfers[:80]
+        league["activity_market_moves"] = mv_moves[:30]
+        league["activity_other"] = other[:15]
+
+        # Deterministic buying profile per manager — who spends, how much,
+        # how often. Facts only; the reading of them belongs in the briefing.
+        profiles = {}
+        for t in transfers:
+            buyer, price = t.get("buyer"), t.get("price")
+            if not buyer:
+                continue
+            prof = profiles.setdefault(buyer, {
+                "purchases": 0, "total_spent": 0, "prices": [], "players": [],
+            })
+            prof["purchases"] += 1
+            if isinstance(price, (int, float)):
+                prof["total_spent"] += price
+                prof["prices"].append(price)
+            if t.get("player"):
+                prof["players"].append(t["player"])
+        for buyer, prof in profiles.items():
+            prices = prof.pop("prices")
+            prof["players"] = prof["players"][:12]
+            if prices:
+                prof["avg_price"] = round(sum(prices) / len(prices))
+                prof["max_price"] = max(prices)
+                prof["min_price"] = min(prices)
+        league["transfers_by_buyer"] = profiles
+
         league["activity_types_seen"] = sorted(
-            {e.get("type") for e in events if e.get("type") is not None}
+            {e.get("t") for e in items if isinstance(e, dict) and e.get("t") is not None}
         )
-        # One full example per event type: the meaning of a type code is not
-        # documented anywhere, so keep a specimen and let the briefing read
-        # the fields rather than assume what a code means.
-        by_type = {}
-        for e in events:
-            t = e.get("type")
-            if t is not None and t not in by_type:
-                by_type[t] = e
-        league["activity_example_per_type"] = by_type
         league["activity_note"] = (
-            "type=3 sind Marktwert-Aenderungen. Andere Typen (z.B. 15, 22) koennen "
-            "Transfers/Angebote sein - pruefe die Felder im jeweiligen data-Objekt "
-            "(Preis, Kaeufer, Verkaeufer) statt den Code zu erraten."
+            "activity_transfers = echte Kaeufe (type 15) mit Kaeufer, Spieler und "
+            "gezahltem Preis. activity_market_moves = reine Marktwert-Aenderungen "
+            "(type 3). activity_other = Sonstiges, z.B. type 22 = Tagesbonus "
+            "(bn = Betrag). transfers_by_buyer = je Manager Anzahl Kaeufe, "
+            "Gesamtausgaben, Durchschnitts-, Hoechst- und Tiefstpreis."
         )
 
     lineup = try_get(f"/leagues/{lid}/lineup", "lineup")
@@ -417,18 +469,6 @@ def collect(league_entry, me_user):
         days = find_longest_list(fixtures) or []
         # Only the matchdays around now matter for a daily briefing.
         league["matchdays"] = [scalars(d) for d in days[:3]]
-
-    # Bundesliga team standings, and a tid -> team name map so player rows
-    # can name a club instead of an opaque team id.
-    team_names = {}
-    comp_rank = try_get(f"/competitions/{cpi}/ranking", "competition ranking")
-    if comp_rank and isinstance(comp_rank.get("it"), list):
-        rows = [scalars(t) for t in comp_rank["it"]]
-        league["bundesliga_table"] = rows
-        for t in rows:
-            if t.get("tid") and t.get("tn"):
-                team_names[str(t["tid"])] = t["tn"]
-        league["team_names"] = team_names
 
     # Top scorers of the competition — shape is {"it":[{pi,n,tid,p,pos,...}]}.
     pool = try_get(f"/competitions/{cpi}/players", "top players")
@@ -603,8 +643,16 @@ def main():
     else:
         print("    WARNUNG: keine Ereignisdetails - Feed liefert nur Stummel")
     print(f"  Feed-Typen: {league.get('activity_types_seen')}")
-    for t, ex in (league.get("activity_example_per_type") or {}).items():
-        print(f"    Typ {t}: {json.dumps(ex, ensure_ascii=False)[:200]}")
+    trs = league.get("activity_transfers") or []
+    print(f"  Transfers (type 15): {len(trs)}")
+    for t in trs[:3]:
+        print(f"    {t.get('at')} {t.get('buyer')} kauft {t.get('player')} "
+              f"fuer {t.get('price')}")
+    profs = league.get("transfers_by_buyer") or {}
+    print(f"  Kaeuferprofile: {len(profs)}")
+    for name, p in list(profs.items())[:5]:
+        print(f"    {name}: {p['purchases']} Kaeufe, {p['total_spent']} gesamt, "
+              f"Schnitt {p.get('avg_price')}")
 
     started = league.get("season_started")
     print(f"  Saison gestartet: {started}"
