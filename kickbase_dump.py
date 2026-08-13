@@ -338,12 +338,43 @@ def collect(league_entry, me_user):
             for u in (ranking.get("us") or [])
         ]
 
-    # Keep the feed's nested payload: that is where player, price and
-    # buyer/seller live. Flattening it produced timestamps and nothing else.
-    activity = try_get(f"/leagues/{lid}/activitiesFeed", "activity feed")
+    # Feed shape is known from the endpoint probe: {"af": [ {..,"data":{..}} ]}.
+    # Access it explicitly — the "longest list" heuristic silently returned
+    # the wrong list here and stripped every entry down to its timestamp.
+    activity = try_get(f"/leagues/{lid}/activitiesFeed?max=50", "activity feed")
     if activity:
-        items = find_longest_list(activity) or []
-        league["activity_recent"] = [prune_deep(i) for i in items[:50]]
+        items = activity.get("af")
+        if not isinstance(items, list):
+            items = find_longest_list(activity) or []
+        events = []
+        for entry in items[:50]:
+            if not isinstance(entry, dict):
+                continue
+            ev = {
+                "id": entry.get("i"),
+                "type": entry.get("t"),
+                "at": entry.get("dt"),
+            }
+            payload = entry.get("data")
+            if isinstance(payload, dict):
+                ev["data"] = {
+                    k: v for k, v in payload.items()
+                    if k not in NOISE_KEYS and not isinstance(v, (dict, list))
+                }
+                if payload.get("fn") or payload.get("ln"):
+                    ev["player"] = " ".join(
+                        p for p in [str(payload.get("fn") or "").strip(),
+                                    str(payload.get("ln") or "").strip()] if p
+                    )
+            events.append(ev)
+        league["activity_recent"] = events
+        league["activity_types_seen"] = sorted(
+            {e.get("type") for e in events if e.get("type") is not None}
+        )
+        league["activity_note"] = (
+            "type=3 sind Marktwert-Aenderungen (kein Kaeufer/Preis). "
+            "Transfers erscheinen mit anderem type-Wert, sobald welche stattfinden."
+        )
 
     lineup = try_get(f"/leagues/{lid}/lineup", "lineup")
     if lineup:
@@ -357,32 +388,37 @@ def collect(league_entry, me_user):
         # Only the matchdays around now matter for a daily briefing.
         league["matchdays"] = [scalars(d) for d in days[:3]]
 
-    bl_table = try_get(f"/competitions/{cpi}/table", "bundesliga table")
-    if bl_table:
-        rows = find_longest_list(bl_table) or []
-        league["bundesliga_table"] = [scalars(t) for t in rows]
+    # Bundesliga team standings, and a tid -> team name map so player rows
+    # can name a club instead of an opaque team id.
+    team_names = {}
+    comp_rank = try_get(f"/competitions/{cpi}/ranking", "competition ranking")
+    if comp_rank and isinstance(comp_rank.get("it"), list):
+        rows = [scalars(t) for t in comp_rank["it"]]
+        league["bundesliga_table"] = rows
+        for t in rows:
+            if t.get("tid") and t.get("tn"):
+                team_names[str(t["tid"])] = t["tn"]
+        league["team_names"] = team_names
 
-    # Full player pool is ~500 entries — keep only the elite as a reference
-    # point for "what does a top score even look like this season".
-    # Reference set of the league's best players. The previous version
-    # filtered on an "ap" field this endpoint does not use and silently
-    # produced an empty list — score off whatever ranking field exists.
-    pool = try_get(f"/competitions/{cpi}/players", "all players")
+    # Top scorers of the competition — shape is {"it":[{pi,n,tid,p,pos,...}]}.
+    pool = try_get(f"/competitions/{cpi}/players", "top players")
     if pool:
-        entries = find_longest_list(pool) or []
-        flat = [derive_metrics(scalars(p)) for p in entries]
-
-        def rank_score(p):
-            for key in ("ap", "avg", "averagePoints", "p", "tp", "mv"):
-                v = p.get(key)
-                if isinstance(v, (int, float)):
-                    return v
-            return 0
-
-        scored = [p for p in flat if rank_score(p) > 0]
-        scored.sort(key=rank_score, reverse=True)
-        league["top_players_reference"] = scored[:30] or flat[:30]
-        league["top_players_pool_size"] = len(flat)
+        entries = pool.get("it")
+        if not isinstance(entries, list):
+            entries = find_longest_list(pool) or []
+        flat = []
+        for p in entries:
+            rec = scalars(p)
+            if team_names.get(str(rec.get("tid"))):
+                rec["team"] = team_names[str(rec["tid"])]
+            rec["position_text"] = POSITION_TEXT.get(rec.get("pos"), "?")
+            flat.append(rec)
+        flat.sort(key=lambda p: p.get("p") if isinstance(p.get("p"), (int, float)) else 0,
+                  reverse=True)
+        league["top_players_reference"] = flat[:30]
+        league["top_players_note"] = (
+            "Beste Spieler des Wettbewerbs nach Gesamtpunkten (p) als Vergleichsmassstab."
+        )
 
     # ---- market (with per-player enrichment) ----
     market_raw = try_get(f"/leagues/{lid}/market", "market") or {}
@@ -390,7 +426,10 @@ def collect(league_entry, me_user):
     for p in (market_raw.get("it") or []):
         pid = p.get("i")
         base = player_base(p, include_market_fields=True)
-        market_players.append(enrich_player(lid, pid, base) if pid else base)
+        rec = enrich_player(lid, pid, base) if pid else base
+        if team_names.get(str(rec.get("tid"))):
+            rec["team"] = team_names[str(rec["tid"])]
+        market_players.append(rec)
     market = {
         "fetched_at": stamp,
         "market_closed": market_raw.get("c"),
@@ -411,6 +450,8 @@ def collect(league_entry, me_user):
         pid = p.get("i")
         base = player_base(p)
         rec = enrich_player(lid, pid, base) if pid else base
+        if team_names.get(str(rec.get("tid"))):
+            rec["team"] = team_names[str(rec["tid"])]
         if str(pid) in my_listings:
             rec["listed_by_me"] = True
             rec["my_asking_price"] = my_listings[str(pid)]
@@ -520,6 +561,36 @@ def main():
     print(f"  {probe['endpoints_ok']} OK, {len(failed)} fehlgeschlagen")
     for e in failed[:15]:
         print(f"  {e['status']} {e['path']}")
+
+    # Self-check: these two silently emptied themselves before and nobody
+    # noticed until the briefing came out hollow. Print proof, every run.
+    print("\n=== INHALTS-KONTROLLE ===")
+    acts = league.get("activity_recent") or []
+    with_data = [a for a in acts if a.get("data")]
+    print(f"  Feed: {len(acts)} Ereignisse, davon {len(with_data)} mit Details")
+    if with_data:
+        print(f"    Beispiel: {json.dumps(with_data[0], ensure_ascii=False)[:220]}")
+    else:
+        print("    WARNUNG: keine Ereignisdetails - Feed liefert nur Stummel")
+    print(f"  Feed-Typen: {league.get('activity_types_seen')}")
+
+    tops = league.get("top_players_reference") or []
+    print(f"  Top-Spieler: {len(tops)} Eintraege")
+    if tops:
+        t = tops[0]
+        print(f"    Bester: {t.get('n')} ({t.get('team', t.get('tid'))}) {t.get('p')} Punkte")
+    else:
+        print("    WARNUNG: Referenzliste leer")
+
+    print(f"  Vereinsnamen zugeordnet: {len(team_names)}")
+    listed = [p for p in squad['players'] if p.get('listed_by_me')]
+    print(f"  Von dir zum Verkauf gelistet: {len(listed)}"
+          + (f" ({', '.join(p.get('name', '?') for p in listed)})" if listed else ""))
+    sample = next((p for p in market['players'] if p.get('eff_points_per_mio')), None)
+    if sample:
+        print(f"  Kennzahlen-Beispiel: {sample.get('name')} "
+              f"{sample.get('eff_points_per_mio')} Pkt/Mio, "
+              f"24h {sample.get('mv_change_24h_pct')}%")
 
     print("\n=== DATEIGROESSEN ===")
     rendered = {}
