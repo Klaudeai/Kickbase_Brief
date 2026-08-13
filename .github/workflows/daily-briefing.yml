@@ -2,12 +2,10 @@ name: Kickbase Daily Briefing
 
 on:
   schedule:
-    # 06:00 UTC = 08:00 Europe/Berlin during CEST (summer).
-    # In winter (CET, UTC+1) this will fire at 07:00 Berlin time instead —
-    # GitHub Actions cron is always UTC and does not follow DST. Adjust the
-    # minute/hour below in autumn if you want it to stay fixed at 08:00.
-    - cron: "0 6 * * *"
-  workflow_dispatch: {}  # lets you trigger a run manually from the Actions tab to test
+    # 05:45 UTC — bewusst ~20 Minuten VOR dem Cowork-Briefing (ca. 06:08 UTC),
+    # damit die Rohdaten immer frisch sind, wenn die Auswertung startet.
+    - cron: "45 5 * * *"
+  workflow_dispatch: {}
 
 jobs:
   briefing:
@@ -22,7 +20,19 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run briefing
+      # Rohdaten-Dump: zieht alles und legt es als mehrere Dateien im Gist ab.
+      - name: Dump raw data
+        env:
+          KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
+          KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
+          KICKBASE_LEAGUE_NAME: ${{ secrets.KICKBASE_LEAGUE_NAME }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+        run: python kickbase_dump.py
+
+      # Kurzfassung im Log + optionaler Handy-Push (unabhängig vom Briefing).
+      - name: Text summary
+        if: always()
         env:
           KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
           KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
