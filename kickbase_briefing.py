@@ -78,7 +78,23 @@ def eur(v):
         return str(v)
 
 
-def build_report(token, user_id, league_entry):
+def find_own_row(rows, user_id, email):
+    if user_id:
+        for u in rows:
+            if u.get("i") == user_id:
+                return u
+    # Fallback: match the ranking display name against the email's local
+    # part (works for accounts where the display name is a plain first
+    # name, e.g. "kai.mayen@..." -> "Kai").
+    local_part = email.split("@")[0].lower()
+    for u in rows:
+        name = (u.get("n") or "").strip().lower()
+        if name and (name in local_part or local_part.startswith(name)):
+            return u
+    return None
+
+
+def build_report(token, user_id, league_entry, email):
     lid = league_entry["i"]
     lines = []
     lines.append(f"KICKBASE BRIEFING - {league_entry.get('n', '?')} - {date.today().isoformat()}")
@@ -94,9 +110,14 @@ def build_report(token, user_id, league_entry):
     try:
         ranking = get(f"/leagues/{lid}/ranking", token)
         rows = sorted(ranking.get("us", []), key=lambda u: u.get("spl", 999))
+        own_row = find_own_row(rows, user_id, email)
+        own_id = own_row.get("i") if own_row else None
+        all_zero = all((u.get("sp", 0) or 0) == 0 for u in rows)
         lines.append("TABELLE")
+        if all_zero:
+            lines.append("  (Saison hat noch keinen gespielten Spieltag - Reihenfolge ist noch nicht aussagekraeftig)")
         for u in rows:
-            marker = "  <- DU" if user_id and u.get("i") == user_id else ""
+            marker = "  <- DU" if own_id and u.get("i") == own_id else ""
             pts = u.get("sp", 0)
             lines.append(f"  {u.get('spl', '?')}. {u.get('n', '?')} - {pts} Pkt{marker}")
         lines.append("")
@@ -114,7 +135,9 @@ def build_report(token, user_id, league_entry):
         if risers:
             for p in risers[:5]:
                 pos = POSITION_LABELS.get(p.get("pos"), "?")
-                lines.append(f"  {p.get('fn', '')} {p.get('n', '')} ({pos}) - {eur(p.get('mv', 0))} steigend")
+                name = f"{p.get('fn', '')} {p.get('n', '')}".split()
+                name = " ".join(name)
+                lines.append(f"  {name} ({pos}) - {eur(p.get('mv', 0))} steigend")
         else:
             lines.append("  keine")
         lines.append("")
@@ -123,7 +146,9 @@ def build_report(token, user_id, league_entry):
         if fallers:
             for p in fallers[:5]:
                 pos = POSITION_LABELS.get(p.get("pos"), "?")
-                lines.append(f"  {p.get('fn', '')} {p.get('n', '')} ({pos}) - {eur(p.get('mv', 0))} fallend")
+                name = f"{p.get('fn', '')} {p.get('n', '')}".split()
+                name = " ".join(name)
+                lines.append(f"  {name} ({pos}) - {eur(p.get('mv', 0))} fallend")
         else:
             lines.append("  keine")
         lines.append("")
@@ -171,7 +196,7 @@ def main():
 
     token, user_id = login(email, password)
     league_entry = find_league(token, league_name)
-    report = build_report(token, user_id, league_entry)
+    report = build_report(token, user_id, league_entry, email)
 
     print(report)
 
