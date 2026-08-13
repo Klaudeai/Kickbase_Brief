@@ -28,6 +28,8 @@ jobs:
           KICKBASE_LEAGUE_NAME: ${{ secrets.KICKBASE_LEAGUE_NAME }}
           GIST_ID: ${{ secrets.GIST_ID }}
           GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: python kickbase_dump.py
 
       # Kurzfassung im Log + optionaler Handy-Push (unabhängig vom Briefing).
