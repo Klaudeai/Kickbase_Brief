@@ -61,6 +61,31 @@ def scalars(d):
     }
 
 
+def prune_deep(obj, _depth=0):
+    """Drop noise keys but KEEP nested structure.
+
+    scalars() is wrong for things like the activity feed, where the payload
+    that matters (which player, what price, who bought) sits in a nested
+    object — flattening leaves nothing but timestamps."""
+    if _depth > 6:
+        return None
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in NOISE_KEYS:
+                continue
+            if isinstance(v, (dict, list)):
+                sub = prune_deep(v, _depth + 1)
+                if sub:
+                    out[k] = sub
+            else:
+                out[k] = v
+        return out
+    if isinstance(obj, list):
+        return [x for x in (prune_deep(i, _depth + 1) for i in obj) if x]
+    return obj
+
+
 def find_longest_list(obj, _depth=0):
     """Locate the main data array in a response of unknown shape."""
     if _depth > 6:
@@ -197,14 +222,70 @@ def find_league(name_query):
 # per-player enrichment
 # --------------------------------------------------------------------------
 
+STATUS_TEXT = {
+    0: "fit", 1: "verletzt", 2: "angeschlagen", 4: "Aufbautraining",
+    8: "gesperrt (Rot)", 16: "gesperrt (Gelb-Rot)", 32: "gesperrt (5. Gelbe)",
+    64: "nicht im Kader", 128: "nicht in der Liga", 256: "fehlt",
+}
+POSITION_TEXT = {1: "TW", 2: "ABW", 3: "MF", 4: "ST"}
+
+
+def derive_metrics(rec):
+    """Pre-compute the arithmetic the briefing would otherwise redo by hand.
+
+    These are facts, not judgements — the interpretation still happens in
+    the briefing. Computing them here removes a whole class of silent
+    arithmetic and field-mix-up errors."""
+    # Unambiguous display name so first/last names can't be recombined wrongly.
+    full = " ".join(
+        p for p in [str(rec.get("fn") or "").strip(), str(rec.get("n") or "").strip()] if p
+    )
+    if full:
+        rec["name"] = full
+    rec["position_text"] = POSITION_TEXT.get(rec.get("pos"), "?")
+    rec["status_text"] = STATUS_TEXT.get(rec.get("st"), f"unbekannt({rec.get('st')})")
+
+    ap, mv = rec.get("ap"), rec.get("mv")
+    if isinstance(ap, (int, float)) and isinstance(mv, (int, float)) and mv:
+        rec["eff_points_per_mio"] = round(ap / (mv / 1_000_000), 1)
+
+    hist = (rec.get("mv_history") or {}).get("values") or []
+    if len(hist) >= 2 and hist[-2]:
+        rec["mv_change_24h"] = hist[-1] - hist[-2]
+        rec["mv_change_24h_pct"] = round((hist[-1] / hist[-2] - 1) * 100, 2)
+    if len(hist) >= 8 and hist[-8]:
+        rec["mv_change_7d"] = hist[-1] - hist[-8]
+        rec["mv_change_7d_pct"] = round((hist[-1] / hist[-8] - 1) * 100, 2)
+    if len(hist) >= 3 and hist[0]:
+        rec["mv_change_period"] = hist[-1] - hist[0]
+        rec["mv_change_period_pct"] = round((hist[-1] / hist[0] - 1) * 100, 2)
+
+    form = rec.get("recent_form") or []
+    if form:
+        mins = [f.get("mp") for f in form if isinstance(f.get("mp"), (int, float))]
+        pts = [f.get("p") for f in form if isinstance(f.get("p"), (int, float))]
+        if mins:
+            rec["minutes_last_matchdays"] = sum(mins)
+            rec["appearances_last_matchdays"] = sum(1 for m in mins if m > 0)
+            rec["matchdays_counted"] = len(mins)
+        if pts:
+            rec["points_recent_avg"] = round(sum(pts) / len(pts), 1)
+
+    # A player with zero minutes across every recorded matchday is not
+    # buyable regardless of what his status flag claims.
+    if rec.get("matchdays_counted") and rec.get("appearances_last_matchdays") == 0:
+        rec["no_recent_appearances"] = True
+
+    return rec
+
+
 def enrich_player(lid, pid, base_fields):
     """Base entry + detail + recent market value trend + recent form."""
     rec = dict(base_fields)
 
     detail = try_get(f"/leagues/{lid}/players/{pid}", "detail")
     if detail:
-        flat = scalars(detail)
-        for k, v in flat.items():
+        for k, v in scalars(detail).items():
             rec.setdefault(k, v)
 
     hist = try_get(f"/leagues/{lid}/players/{pid}/marketvalue/92", "mv history")
@@ -219,7 +300,7 @@ def enrich_player(lid, pid, base_fields):
         if compact:
             rec["recent_form"] = compact
 
-    return rec
+    return derive_metrics(rec)
 
 
 def player_base(p, include_market_fields=False):
@@ -257,10 +338,12 @@ def collect(league_entry, me_user):
             for u in (ranking.get("us") or [])
         ]
 
+    # Keep the feed's nested payload: that is where player, price and
+    # buyer/seller live. Flattening it produced timestamps and nothing else.
     activity = try_get(f"/leagues/{lid}/activitiesFeed", "activity feed")
     if activity:
         items = find_longest_list(activity) or []
-        league["activity_recent"] = [scalars(i) for i in items[:40]]
+        league["activity_recent"] = [prune_deep(i) for i in items[:50]]
 
     lineup = try_get(f"/leagues/{lid}/lineup", "lineup")
     if lineup:
@@ -281,13 +364,25 @@ def collect(league_entry, me_user):
 
     # Full player pool is ~500 entries — keep only the elite as a reference
     # point for "what does a top score even look like this season".
+    # Reference set of the league's best players. The previous version
+    # filtered on an "ap" field this endpoint does not use and silently
+    # produced an empty list — score off whatever ranking field exists.
     pool = try_get(f"/competitions/{cpi}/players", "all players")
     if pool:
         entries = find_longest_list(pool) or []
-        flat = [scalars(p) for p in entries]
-        flat = [p for p in flat if isinstance(p.get("ap"), (int, float))]
-        flat.sort(key=lambda p: p.get("ap", 0), reverse=True)
-        league["top_players_reference"] = flat[:30]
+        flat = [derive_metrics(scalars(p)) for p in entries]
+
+        def rank_score(p):
+            for key in ("ap", "avg", "averagePoints", "p", "tp", "mv"):
+                v = p.get(key)
+                if isinstance(v, (int, float)):
+                    return v
+            return 0
+
+        scored = [p for p in flat if rank_score(p) > 0]
+        scored.sort(key=rank_score, reverse=True)
+        league["top_players_reference"] = scored[:30] or flat[:30]
+        league["top_players_pool_size"] = len(flat)
 
     # ---- market (with per-player enrichment) ----
     market_raw = try_get(f"/leagues/{lid}/market", "market") or {}
@@ -303,13 +398,29 @@ def collect(league_entry, me_user):
     }
 
     # ---- own squad (with per-player enrichment) ----
+    # Players I listed for sale myself show up on the market owned by me.
+    my_uid = me_user.get("i") or me_user.get("id")
+    my_listings = {}
+    for p in market_players:
+        if my_uid and str(p.get("owner_id")) == str(my_uid):
+            my_listings[str(p.get("i"))] = p.get("prc")
+
     squad_raw = try_get(f"/leagues/{lid}/squad", "own squad") or {}
     squad_players = []
     for p in (squad_raw.get("it") or []):
         pid = p.get("i")
         base = player_base(p)
-        squad_players.append(enrich_player(lid, pid, base) if pid else base)
-    squad = {"fetched_at": stamp, "players": squad_players}
+        rec = enrich_player(lid, pid, base) if pid else base
+        if str(pid) in my_listings:
+            rec["listed_by_me"] = True
+            rec["my_asking_price"] = my_listings[str(pid)]
+        squad_players.append(rec)
+    squad = {
+        "fetched_at": stamp,
+        "players": squad_players,
+        "listed_by_me_count": len(my_listings),
+        "note": "listed_by_me=true bedeutet: von Kai selbst zum Verkauf gestellt.",
+    }
 
     # ---- rivals (squad composition only, no deep history) ----
     rivals = []
