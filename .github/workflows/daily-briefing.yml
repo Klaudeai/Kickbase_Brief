@@ -2,8 +2,12 @@ name: Kickbase Daily Briefing
 
 on:
   schedule:
+    # 06:00 UTC = 08:00 Europe/Berlin during CEST (summer).
+    # In winter (CET, UTC+1) this will fire at 07:00 Berlin time instead —
+    # GitHub Actions cron is always UTC and does not follow DST. Adjust the
+    # minute/hour below in autumn if you want it to stay fixed at 08:00.
     - cron: "0 6 * * *"
-  workflow_dispatch: {}
+  workflow_dispatch: {}  # lets you trigger a run manually from the Actions tab to test
 
 jobs:
   briefing:
@@ -24,4 +28,6 @@ jobs:
           KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
           KICKBASE_LEAGUE_NAME: ${{ secrets.KICKBASE_LEAGUE_NAME }}
           NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
         run: python kickbase_briefing.py
