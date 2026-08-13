@@ -333,10 +333,30 @@ def collect(league_entry, me_user):
 
     ranking = try_get(f"/leagues/{lid}/ranking", "table")
     if ranking:
-        league["ranking"] = [
+        rows = [
             {**scalars(u), "matchday_points": u.get("lp")}
             for u in (ranking.get("us") or [])
         ]
+        league["ranking"] = rows
+
+        # Before the first matchday every season score is zero. Every points
+        # figure in this dump then describes LAST season, not current form —
+        # a distinction that silently turns "efficiency" into nostalgia.
+        season_points = [
+            r.get("sp") for r in rows if isinstance(r.get("sp"), (int, float))
+        ]
+        started = any(sp > 0 for sp in season_points) if season_points else None
+        league["season_started"] = started
+        if started is False:
+            league["season_warning"] = (
+                "Der erste Spieltag dieser Saison wurde noch nicht gespielt. "
+                "Alle Punktwerte (p, ap, points_recent_avg, recent_form, "
+                "top_players_reference) stammen aus der VORSAISON und sagen "
+                "nichts ueber die aktuelle Form oder Rolle im Team. "
+                "Vereinswechsel, neue Trainer und Kaderrollen sind darin nicht "
+                "abgebildet - Effizienzwerte deshalb nur als grober Anhaltspunkt "
+                "verwenden und Einsatzchancen ueber aktuelle News pruefen."
+            )
 
     # Feed shape is known from the endpoint probe: {"af": [ {..,"data":{..}} ]}.
     # Access it explicitly — the "longest list" heuristic silently returned
@@ -371,9 +391,19 @@ def collect(league_entry, me_user):
         league["activity_types_seen"] = sorted(
             {e.get("type") for e in events if e.get("type") is not None}
         )
+        # One full example per event type: the meaning of a type code is not
+        # documented anywhere, so keep a specimen and let the briefing read
+        # the fields rather than assume what a code means.
+        by_type = {}
+        for e in events:
+            t = e.get("type")
+            if t is not None and t not in by_type:
+                by_type[t] = e
+        league["activity_example_per_type"] = by_type
         league["activity_note"] = (
-            "type=3 sind Marktwert-Aenderungen (kein Kaeufer/Preis). "
-            "Transfers erscheinen mit anderem type-Wert, sobald welche stattfinden."
+            "type=3 sind Marktwert-Aenderungen. Andere Typen (z.B. 15, 22) koennen "
+            "Transfers/Angebote sein - pruefe die Felder im jeweiligen data-Objekt "
+            "(Preis, Kaeufer, Verkaeufer) statt den Code zu erraten."
         )
 
     lineup = try_get(f"/leagues/{lid}/lineup", "lineup")
@@ -573,6 +603,12 @@ def main():
     else:
         print("    WARNUNG: keine Ereignisdetails - Feed liefert nur Stummel")
     print(f"  Feed-Typen: {league.get('activity_types_seen')}")
+    for t, ex in (league.get("activity_example_per_type") or {}).items():
+        print(f"    Typ {t}: {json.dumps(ex, ensure_ascii=False)[:200]}")
+
+    started = league.get("season_started")
+    print(f"  Saison gestartet: {started}"
+          + ("  -> Punkte stammen aus der VORSAISON" if started is False else ""))
 
     tops = league.get("top_players_reference") or []
     print(f"  Top-Spieler: {len(tops)} Eintraege")
@@ -582,7 +618,7 @@ def main():
     else:
         print("    WARNUNG: Referenzliste leer")
 
-    print(f"  Vereinsnamen zugeordnet: {len(team_names)}")
+    print(f"  Vereinsnamen zugeordnet: {len(league.get('team_names') or {})}")
     listed = [p for p in squad['players'] if p.get('listed_by_me')]
     print(f"  Von dir zum Verkauf gelistet: {len(listed)}"
           + (f" ({', '.join(p.get('name', '?') for p in listed)})" if listed else ""))
