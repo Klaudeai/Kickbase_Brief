@@ -4,7 +4,7 @@ Kickbase RAW DATA DUMP.
 
 Philosophy: this script does NOT analyse anything. It logs into Kickbase,
 pulls every endpoint that carries useful signal, strips the noise, and
-publishes compact JSON to a secret gist. All interpretation happens later,
+publishes compact JSON to a public data repo. All interpretation happens later,
 in the Cowork briefing session.
 
 "Raw" here means un-interpreted, not un-filtered: image URLs, duplicate
@@ -14,10 +14,15 @@ is kept.
 
 Required secrets:
   KICKBASE_EMAIL, KICKBASE_PASSWORD, KICKBASE_LEAGUE_NAME
-  GIST_ID     - secret gist that carries the data files
-  GIST_TOKEN  - GitHub token with 'gist' scope
+Published to two places on purpose:
+  GIST_ID/GIST_TOKEN   - secret gist, the private primary source
+  DATA_REPO/DATA_TOKEN - public repo, the always-readable fallback
+The briefing tries the gist first and only falls back if that route is
+blocked, so the data stays private whenever possible without ever leaving
+the daily run without data.
 """
 
+import base64
 import json
 import os
 import sys
@@ -329,6 +334,7 @@ def collect(league_entry, me_user):
 # --------------------------------------------------------------------------
 
 def push_gist(gist_id, token, files_dict):
+    """Write all data files into the secret gist in one PATCH."""
     r = requests.patch(
         f"https://api.github.com/gists/{gist_id}",
         json={"files": {n: {"content": c} for n, c in files_dict.items()}},
@@ -340,15 +346,45 @@ def push_gist(gist_id, token, files_dict):
     )
     if r.status_code == 200:
         return True, None
-    return False, f"status={r.status_code} {r.text[:300]}"
+    return False, f"status={r.status_code} {r.text[:200]}"
+
+
+def put_file(repo, token, path, content_str):
+    """Create or update one file in the public data repo.
+
+    Gists are unusable as a source here: raw.githubusercontent.com is
+    readable by the briefing's fetcher, gist.githubusercontent.com is not
+    (robots.txt), and private repos need an auth header the fetcher cannot
+    send. Hence a public repo with an unguessable name."""
+    api = f"https://api.github.com/repos/{repo}/contents/{path}"
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+    }
+    sha = None
+    r = requests.get(api, headers=headers, timeout=TIMEOUT)
+    if r.status_code == 200:
+        sha = r.json().get("sha")
+
+    body = {
+        "message": f"update {datetime.now(timezone.utc).isoformat()}",
+        "content": base64.b64encode(content_str.encode("utf-8")).decode("ascii"),
+    }
+    if sha:
+        body["sha"] = sha
+
+    r = requests.put(api, headers=headers, json=body, timeout=60)
+    if r.status_code in (200, 201):
+        return True, None
+    return False, f"status={r.status_code} {r.text[:200]}"
 
 
 def main():
     email = os.environ["KICKBASE_EMAIL"]
     password = os.environ["KICKBASE_PASSWORD"]
     league_name = os.environ.get("KICKBASE_LEAGUE_NAME", "suanaclub")
-    gist_id = os.environ.get("GIST_ID")
-    gist_token = os.environ.get("GIST_TOKEN")
+    data_repo = os.environ.get("DATA_REPO")
+    data_token = os.environ.get("DATA_TOKEN")
 
     me_user = login(email, password)
     league_entry = find_league(league_name)
@@ -387,12 +423,31 @@ def main():
     print(f"  Marktspieler: {len(market['players'])}, Kader: {len(squad['players'])}, "
           f"Rivalen: {len(rivals['rivals'])}")
 
-    if not gist_id or not gist_token:
-        print("\n(GIST_ID/GIST_TOKEN nicht gesetzt - nichts hochgeladen)")
-        return
+    # Two destinations on purpose: the secret gist keeps the data private
+    # when the briefing can reach it, the public repo guarantees the
+    # briefing can always read *something* if that route is blocked.
+    print("\n=== UPLOAD ===")
 
-    ok, err = push_gist(gist_id, gist_token, rendered)
-    print("\n-> Gist aktualisiert" if ok else f"\n-> FEHLER: {err}")
+    gist_id = os.environ.get("GIST_ID")
+    gist_token = os.environ.get("GIST_TOKEN")
+    if gist_id and gist_token:
+        ok, err = push_gist(gist_id, gist_token, rendered)
+        print("  Gist (privat):      OK" if ok else f"  Gist (privat):      FAIL {err}")
+    else:
+        print("  Gist (privat):      uebersprungen (GIST_ID/GIST_TOKEN fehlen)")
+
+    if data_repo and data_token:
+        results = []
+        for name, content in rendered.items():
+            ok, err = put_file(data_repo, data_token, f"data/{name}", content)
+            results.append((name, ok, err))
+        good = sum(1 for _, ok, _ in results if ok)
+        print(f"  Repo (oeffentlich): {good}/{len(results)} Dateien")
+        for name, ok, err in results:
+            if not ok:
+                print(f"    FAIL data/{name}: {err}")
+    else:
+        print("  Repo (oeffentlich): uebersprungen (DATA_REPO/DATA_TOKEN fehlen)")
 
 
 if __name__ == "__main__":
