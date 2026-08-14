@@ -23,9 +23,11 @@ the daily run without data.
 """
 
 import base64
+import hashlib
 import json
 import os
 import sys
+import time
 from datetime import datetime, timezone
 
 import requests
@@ -571,34 +573,62 @@ def push_gist(gist_id, token, files_dict):
     return False, f"status={r.status_code} {r.text[:200]}"
 
 
-def put_file(repo, token, path, content_str):
-    """Create or update one file in the public data repo.
+def blob_sha(content_str):
+    """Git's own hash for a blob — lets us prove a write actually landed."""
+    data = content_str.encode("utf-8")
+    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
-    Gists are unusable as a source here: raw.githubusercontent.com is
-    readable by the briefing's fetcher, gist.githubusercontent.com is not
-    (robots.txt), and private repos need an auth header the fetcher cannot
-    send. Hence a public repo with an unguessable name."""
+
+def put_file(repo, token, path, content_str, attempts=3):
+    """Create or update one file in the public data repo, and VERIFY it.
+
+    A 200 from the contents API is not proof: a run once reported "5/5
+    files written" while only the smallest file actually changed. So the
+    blob hash GitHub reports back is compared against the hash of what we
+    sent, and a stale-sha conflict is retried with a freshly read sha."""
     api = f"https://api.github.com/repos/{repo}/contents/{path}"
     headers = {
         "Authorization": f"Bearer {token}",
         "Accept": "application/vnd.github+json",
     }
-    sha = None
-    r = requests.get(api, headers=headers, timeout=TIMEOUT)
-    if r.status_code == 200:
-        sha = r.json().get("sha")
+    want = blob_sha(content_str)
+    encoded = base64.b64encode(content_str.encode("utf-8")).decode("ascii")
+    last_err = None
 
-    body = {
-        "message": f"update {datetime.now(timezone.utc).isoformat()}",
-        "content": base64.b64encode(content_str.encode("utf-8")).decode("ascii"),
-    }
-    if sha:
-        body["sha"] = sha
+    for attempt in range(1, attempts + 1):
+        sha = None
+        r = requests.get(api, headers=headers, timeout=TIMEOUT)
+        if r.status_code == 200:
+            current = r.json()
+            if current.get("sha") == want:
+                return True, None          # already identical, nothing to do
+            sha = current.get("sha")
+        elif r.status_code not in (404,):
+            last_err = f"GET {r.status_code} {r.text[:120]}"
 
-    r = requests.put(api, headers=headers, json=body, timeout=60)
-    if r.status_code in (200, 201):
-        return True, None
-    return False, f"status={r.status_code} {r.text[:200]}"
+        body = {
+            "message": f"update {datetime.now(timezone.utc).isoformat()}",
+            "content": encoded,
+        }
+        if sha:
+            body["sha"] = sha
+
+        r = requests.put(api, headers=headers, json=body, timeout=90)
+        if r.status_code in (200, 201):
+            got = (r.json().get("content") or {}).get("sha")
+            if got == want:
+                return True, None
+            last_err = f"geschrieben, aber Hash weicht ab (erwartet {want[:8]}, bekam {str(got)[:8]})"
+        elif r.status_code == 409:
+            last_err = "409 Konflikt (sha veraltet), neuer Versuch"
+            continue
+        else:
+            last_err = f"PUT {r.status_code} {r.text[:150]}"
+
+        if attempt < attempts:
+            time.sleep(1.5 * attempt)
+
+    return False, last_err or "unbekannter Fehler"
 
 
 def main():
@@ -635,14 +665,20 @@ def main():
     # Self-check: these two silently emptied themselves before and nobody
     # noticed until the briefing came out hollow. Print proof, every run.
     print("\n=== INHALTS-KONTROLLE ===")
-    acts = league.get("activity_recent") or []
-    with_data = [a for a in acts if a.get("data")]
-    print(f"  Feed: {len(acts)} Ereignisse, davon {len(with_data)} mit Details")
-    if with_data:
-        print(f"    Beispiel: {json.dumps(with_data[0], ensure_ascii=False)[:220]}")
-    else:
-        print("    WARNUNG: keine Ereignisdetails - Feed liefert nur Stummel")
+    moves = league.get("activity_market_moves") or []
+    others = league.get("activity_other") or []
+    print(f"  Marktwert-Ereignisse: {len(moves)}, Sonstiges: {len(others)}")
+    if moves:
+        m = moves[0]
+        print(f"    zuletzt: {m.get('player')} -> {m.get('market_value')}")
     print(f"  Feed-Typen: {league.get('activity_types_seen')}")
+    known = {3, 15, 22}
+    unknown = [t for t in (league.get("activity_types_seen") or []) if t not in known]
+    if unknown:
+        print(f"    unbekannte Typen {unknown} - Beispiele:")
+        for o in others:
+            if o.get("type") in unknown:
+                print(f"      Typ {o['type']}: {json.dumps(o, ensure_ascii=False)[:180]}")
     trs = league.get("activity_transfers") or []
     print(f"  Transfers (type 15): {len(trs)}")
     for t in trs[:3]:
@@ -707,11 +743,13 @@ def main():
         for name, content in rendered.items():
             ok, err = put_file(data_repo, data_token, f"data/{name}", content)
             results.append((name, ok, err))
+            print(f"    {'OK  ' if ok else 'FAIL'} data/{name} "
+                  f"({len(content)} Zeichen)" + (f" - {err}" if err else ""))
         good = sum(1 for _, ok, _ in results if ok)
-        print(f"  Repo (oeffentlich): {good}/{len(results)} Dateien")
-        for name, ok, err in results:
-            if not ok:
-                print(f"    FAIL data/{name}: {err}")
+        print(f"  Repo (oeffentlich): {good}/{len(results)} Dateien verifiziert")
+        if good < len(results):
+            print("  ACHTUNG: nicht alle Dateien im Repo aktualisiert - "
+                  "das Briefing liest sonst veraltete Daten!")
     else:
         print("  Repo (oeffentlich): uebersprungen (DATA_REPO/DATA_TOKEN fehlen)")
 
