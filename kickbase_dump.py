@@ -400,13 +400,25 @@ def collect(league_entry, me_user):
             ) or None
 
             if etype == 15:
+                buyer = payload.get("byr")
+                seller = payload.get("slr") or payload.get("sen")
+                # A type-15 event without a buyer is a sale back to Kickbase,
+                # not a purchase by nobody. Labelling it wrong produced
+                # "None kauft Malatini" in the log.
+                if buyer:
+                    kind = "kauf"
+                elif seller:
+                    kind = "verkauf"
+                else:
+                    kind = "verkauf_an_kickbase"
                 transfers.append({
                     "at": entry.get("dt"),
+                    "kind": kind,
                     "player": player,
                     "player_id": payload.get("pi"),
                     "team": team_names.get(str(payload.get("tid"))),
-                    "buyer": payload.get("byr"),
-                    "seller": payload.get("slr") or payload.get("sen"),
+                    "buyer": buyer,
+                    "seller": seller,
                     "price": payload.get("trp"),
                     "raw": clean,
                 })
@@ -428,6 +440,8 @@ def collect(league_entry, me_user):
         # how often. Facts only; the reading of them belongs in the briefing.
         profiles = {}
         for t in transfers:
+            if t.get("kind") != "kauf":
+                continue
             buyer, price = t.get("buyer"), t.get("price")
             if not buyer:
                 continue
@@ -453,11 +467,12 @@ def collect(league_entry, me_user):
             {e.get("t") for e in items if isinstance(e, dict) and e.get("t") is not None}
         )
         league["activity_note"] = (
-            "activity_transfers = echte Kaeufe (type 15) mit Kaeufer, Spieler und "
-            "gezahltem Preis. activity_market_moves = reine Marktwert-Aenderungen "
-            "(type 3). activity_other = Sonstiges, z.B. type 22 = Tagesbonus "
-            "(bn = Betrag). transfers_by_buyer = je Manager Anzahl Kaeufe, "
-            "Gesamtausgaben, Durchschnitts-, Hoechst- und Tiefstpreis."
+            "activity_transfers = Transferereignisse (type 15) mit Feld kind: "
+            "'kauf' (Kaeufer in buyer), 'verkauf' (Verkaeufer in seller) oder "
+            "'verkauf_an_kickbase' (kein Gegenueber). price = gezahlter Betrag. "
+            "activity_market_moves = reine Marktwert-Aenderungen (type 3). "
+            "activity_other = Sonstiges, z.B. type 22 = Tagesbonus (bn = Betrag). "
+            "transfers_by_buyer zaehlt nur echte Kaeufe."
         )
 
     lineup = try_get(f"/leagues/{lid}/lineup", "lineup")
@@ -681,9 +696,14 @@ def main():
                 print(f"      Typ {o['type']}: {json.dumps(o, ensure_ascii=False)[:180]}")
     trs = league.get("activity_transfers") or []
     print(f"  Transfers (type 15): {len(trs)}")
-    for t in trs[:3]:
-        print(f"    {t.get('at')} {t.get('buyer')} kauft {t.get('player')} "
-              f"fuer {t.get('price')}")
+    for t in trs[:4]:
+        if t.get("kind") == "kauf":
+            what = f"{t.get('buyer')} kauft {t.get('player')}"
+        elif t.get("kind") == "verkauf":
+            what = f"{t.get('seller')} verkauft {t.get('player')}"
+        else:
+            what = f"{t.get('player')} an Kickbase verkauft"
+        print(f"    {t.get('at')} {what} fuer {t.get('price')}")
     profs = league.get("transfers_by_buyer") or {}
     print(f"  Kaeuferprofile: {len(profs)}")
     for name, p in list(profs.items())[:5]:
