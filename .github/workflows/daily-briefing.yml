@@ -2,10 +2,20 @@ name: Kickbase Daily Briefing
 
 on:
   schedule:
-    # 05:45 UTC — bewusst ~20 Minuten VOR dem Cowork-Briefing (ca. 06:08 UTC),
-    # damit die Rohdaten immer frisch sind, wenn die Auswertung startet.
-    - cron: "45 5 * * *"
+    # GitHubs Zeitplan ist nicht verlaesslich: Laeufe verspaeten sich haeufig
+    # um 10-60 Minuten und fallen bei Last auch mal ganz aus. Deshalb drei
+    # Versuche vor dem Briefing (ca. 06:08 UTC) statt einem einzigen.
+    # Ein Lauf, der nichts Neues zu schreiben hat, ist billig und harmlos.
+    - cron: "20 4 * * *"
+    - cron: "5 5 * * *"
+    - cron: "40 5 * * *"
   workflow_dispatch: {}
+
+# Falls sich zwei Laeufe ueberholen: der neuere gewinnt, der aeltere wird
+# abgebrochen. Verhindert, dass ein verspaeteter Lauf frische Daten ueberschreibt.
+concurrency:
+  group: kickbase-dump
+  cancel-in-progress: true
 
 jobs:
   briefing:
@@ -20,7 +30,8 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      # Rohdaten-Dump: zieht alles und legt es als mehrere Dateien im Gist ab.
+      # Rohdaten-Dump: zieht alles, legt es im Gist und im oeffentlichen
+      # Spiegel-Repo ab und verifiziert jeden Schreibvorgang.
       - name: Dump raw data
         env:
           KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
@@ -32,7 +43,7 @@ jobs:
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: python kickbase_dump.py
 
-      # Kurzfassung im Log + optionaler Handy-Push (unabhängig vom Briefing).
+      # Kurzfassung im Log + optionaler Handy-Push.
       - name: Text summary
         if: always()
         env:
