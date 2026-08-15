@@ -117,11 +117,41 @@ def main():
     ]:
         show(path, label)
 
-    print("\n\n=========== C) SONSTIGES ===========")
+    print("\n\n=========== C) OFFENE GEBOTE ===========")
+    # Which of my own bids are outstanding, and how much budget they tie up.
+    market = show(f"/leagues/{lid}/market", "Markt (Feld ofc = Anzahl Gebote?)")
+    first_pid = None
+    if isinstance(market, dict) and isinstance(market.get("it"), list):
+        for p in market["it"]:
+            if p.get("ofc"):
+                first_pid = p.get("i")
+                break
+        first_pid = first_pid or (market["it"][0].get("i") if market["it"] else None)
+    if first_pid:
+        for path, label in [
+            (f"/leagues/{lid}/market/{first_pid}/offers", "Gebote zu einem Spieler"),
+            (f"/leagues/{lid}/players/{first_pid}/offers", "Gebote alt"),
+        ]:
+            show(path, label)
     for path, label in [
+        (f"/leagues/{lid}/me/offers", "eigene Gebote"),
+        (f"/leagues/{lid}/myoffers", "myoffers"),
+        (f"/leagues/{lid}/market/myoffers", "market myoffers"),
         (f"/leagues/{lid}/me/transfers", "eigene Transfers"),
-        (f"/leagues/{lid}/offers", "offene Angebote"),
-        (f"/leagues/{lid}/market/offers", "Markt-Angebote"),
+        (f"/leagues/{lid}/me/budget", "Budgetdetails"),
+    ]:
+        show(path, label)
+
+    print("\n\n=========== D) ALLE BUNDESLIGASPIELER ===========")
+    # /competitions/1/players returns only 25 (top scorers). Find the full pool.
+    for path, label in [
+        (f"/competitions/{cpi}/players?start=0&max=500", "mit max"),
+        (f"/competitions/{cpi}/players?page=1", "mit page"),
+        (f"/competitions/{cpi}/playersearch", "playersearch"),
+        (f"/competitions/{cpi}/search?t=a", "search"),
+        (f"/leagues/{lid}/players", "Liga-Spielerpool"),
+        (f"/leagues/{lid}/players?start=0&max=500", "Liga-Pool mit max"),
+        (f"/competitions/{cpi}/teams/2/players", "Kader eines Vereins (Bayern)"),
     ]:
         show(path, label)
 
