@@ -321,12 +321,15 @@ def player_base(p, include_market_fields=False):
         out["owner_id"] = owner.get("i")
         out["owner_name"] = owner.get("n")
 
-    for key in ("offers", "ofs", "of", "bids", "o"):
-        val = p.get(key)
-        if isinstance(val, list) and val:
-            out["offers"] = [prune_deep(o) for o in val]
-            out["offers_field"] = key
-            break
+    # Bids live in "ofs". The API also personalises each listing: uop/uoid
+    # carry MY standing offer, which is how the third-party tools show open
+    # bids. Both were being deleted as "nested noise".
+    offers = p.get("ofs")
+    if isinstance(offers, list) and offers:
+        out["offers"] = [prune_deep(o) for o in offers]
+    if p.get("uop") is not None:
+        out["my_bid"] = p.get("uop")
+        out["my_bid_user_id"] = p.get("uoid")
 
     # Keep any other nested payload we have not classified, so a future
     # field cannot vanish silently the way offers did.
@@ -659,11 +662,38 @@ def collect(league_entry, me_user, state=None):
     # Whatever name those listings carry is my manager name — useful for
     # telling my own transfers apart from the rivals' in the feed.
     my_name = next(iter(owner_names_seen), None)
+    my_uid = next(
+        (p.get("my_bid_user_id") for p in market_players if p.get("my_bid_user_id")),
+        None,
+    )
     league["my_identity"] = {
         "manager_name": my_name,
+        "user_id": my_uid,
         "squad_size": len(my_player_ids),
-        "derived_from": "Abgleich Kader-IDs gegen Marktlistings (Login liefert keine ID)",
+        "derived_from": "Kader-IDs gegen Marktlistings; user_id aus uoid der eigenen Gebote",
     }
+
+    # Open bids: every listing the API returned a personal offer price for.
+    open_bids = [
+        {
+            "player": p.get("name"),
+            "player_id": p.get("i"),
+            "team": p.get("team"),
+            "position": p.get("position_text"),
+            "my_bid": p.get("my_bid"),
+            "market_value": p.get("mv"),
+            "bid_vs_mv_pct": round((p["my_bid"] / p["mv"] - 1) * 100, 1)
+            if p.get("mv") else None,
+            "competing_offers": p.get("ofc"),
+            "expires_at": p.get("expires_at"),
+            "owner_name": p.get("owner_name"),
+        }
+        for p in market_players if p.get("my_bid") is not None
+    ]
+    league["my_open_bids"] = open_bids
+    league["my_open_bids_total"] = sum(
+        b["my_bid"] for b in open_bids if isinstance(b.get("my_bid"), (int, float))
+    )
 
     squad_players = []
     for p in squad_entries:
@@ -683,10 +713,27 @@ def collect(league_entry, me_user, state=None):
         mv = rec.get("mv")
         if isinstance(gain, (int, float)) and isinstance(mv, (int, float)):
             rec["purchase_price_est"] = mv - gain
-            rec["acquired"] = "gekauft"
             rec["profit_vs_purchase"] = gain
+
+        # The transfer history is authoritative: it names every owner and the
+        # price paid, so "bought" vs "assigned at draft" stops being a guess.
+        hist = try_get(
+            f"/leagues/{lid}/players/{pid}/transferhistory", "transfer history"
+        )
+        entries = (hist or {}).get("it") or []
+        mine = [e for e in entries if str(e.get("unm") or "") == str(my_name or "_")]
+        if mine:
+            last = mine[-1]
+            rec["purchase_price"] = last.get("trp")
+            rec["purchased_at"] = last.get("dt")
+            rec["acquired"] = "gekauft"
+            if isinstance(last.get("trp"), (int, float)) and isinstance(mv, (int, float)):
+                rec["profit_vs_purchase_actual"] = mv - last["trp"]
+        elif entries:
+            rec["acquired"] = "zugelost_oder_uebernommen"
         else:
-            rec["acquired"] = "unbekannt_oder_zugelost"
+            rec["acquired"] = "unbekannt"
+        rec["owner_history_count"] = len(entries)
 
         squad_players.append(rec)
     squad = {
@@ -711,54 +758,57 @@ def collect(league_entry, me_user, state=None):
             rec["dashboard"] = scalars(dash)
         rivals.append(rec)
 
-    # ---- player universe ----
-    # There is no endpoint for the full Bundesliga pool: /competitions/1/players
-    # returns 25 rows whatever parameters are passed. Per-player lookups by id
-    # do work, so assemble a universe from every id we have seen — rivals'
-    # squads, the market, the feed, the top-scorer list — and fetch the market
-    # value history for the ones not already covered.
-    known = {str(p.get("i")) for p in market_players if p.get("i")}
-    known |= {str(p.get("i")) for p in squad_players if p.get("i")}
-
-    candidates = {}
+    # ---- full player pool ----
+    # There is no "all players" endpoint, but every club's squad is readable
+    # via teamprofile — 18 calls cover the entire Bundesliga. This replaces
+    # the earlier guesswork of stitching a pool together from sightings.
+    pool = []
+    owner_by_pid = {}
+    for p in market_players:
+        if p.get("owner_name"):
+            owner_by_pid[str(p.get("i"))] = p["owner_name"]
     for r in rivals:
         for p in (r.get("squad") or []):
-            pid = str(p.get("i") or p.get("pi") or "")
-            if pid and pid not in known:
-                candidates.setdefault(pid, {"owner_name": r.get("name")})
-    for ev in mv_moves:
-        pid = str(ev.get("player_id") or "")
-        if pid and pid not in known:
-            candidates.setdefault(pid, {})
-    for p in (league.get("top_players_reference") or []):
-        pid = str(p.get("pi") or p.get("i") or "")
-        if pid and pid not in known:
-            candidates.setdefault(pid, {})
+            pid_ = str(p.get("i") or p.get("pi") or "")
+            if pid_:
+                owner_by_pid[pid_] = r.get("name")
+    for p in squad_players:
+        owner_by_pid[str(p.get("i"))] = my_name or "ich"
 
-    universe = []
-    for pid, extra in list(candidates.items())[:UNIVERSE_MAX]:
-        detail = try_get(f"/leagues/{lid}/players/{pid}", "universe detail")
-        if not detail:
-            continue
-        rec = scalars(detail)
-        rec.setdefault("i", pid)
-        hist = try_get(f"/leagues/{lid}/players/{pid}/marketvalue/92", "universe mv")
-        if hist:
-            compact = compact_mv_history(hist, MV_HISTORY_DAYS)
-            if compact:
-                rec["mv_history"] = compact
-        rec = derive_metrics(rec)
-        if team_names.get(str(rec.get("tid"))):
-            rec["team"] = team_names[str(rec["tid"])]
-        rec.update({k: v for k, v in extra.items() if v})
-        universe.append(rec)
+    covered = {str(p.get("i")) for p in market_players} | {
+        str(p.get("i")) for p in squad_players
+    }
+    for tid, tname in team_names.items():
+        prof = try_get(f"/competitions/{cpi}/teams/{tid}/teamprofile", "team squad")
+        for p in ((prof or {}).get("it") or []):
+            rec = derive_metrics(scalars(p))
+            rec["team"] = tname
+            pid_ = str(rec.get("i") or "")
+            if owner_by_pid.get(pid_):
+                rec["owner_name"] = owner_by_pid[pid_]
+            rec["on_market"] = pid_ in {str(x.get("i")) for x in market_players}
+            pool.append(rec)
 
-    league["player_universe_note"] = (
-        f"{len(universe)} zusaetzliche Spieler ausserhalb von Markt und eigenem "
-        f"Kader, zusammengesetzt aus Rivalenkadern, Marktwert-Ereignissen und "
-        f"Topscorern. Ein Endpoint fuer alle Bundesligaspieler existiert nicht "
-        f"(/competitions/{cpi}/players liefert immer nur 25). Enthaelt "
-        f"mv_history fuer Marktwertprojektionen."
+    # Market value history is the single most useful field, but 450 extra
+    # calls would bloat runtime and file size. Fetch it for the players that
+    # are not already covered elsewhere, prioritised by market value.
+    need = [p for p in pool if str(p.get("i")) not in covered]
+    need.sort(key=lambda p: p.get("mv") or 0, reverse=True)
+    histories = {}
+    for p in need[:UNIVERSE_MAX]:
+        pid_ = str(p.get("i"))
+        h = try_get(f"/leagues/{lid}/players/{pid_}/marketvalue/92", "pool mv")
+        compact = compact_mv_history(h, MV_HISTORY_DAYS) if h else None
+        if compact:
+            histories[pid_] = compact
+            p["mv_history"] = compact
+            derive_metrics(p)
+
+    league["player_pool_note"] = (
+        f"{len(pool)} Spieler aus allen {len(team_names)} Vereinskadern "
+        f"(teamprofile). mv_history liegt fuer Markt- und Kaderspieler in den "
+        f"jeweiligen Dateien und zusaetzlich fuer die {len(histories)} "
+        f"wertvollsten uebrigen Spieler hier."
     )
 
     league["rivals_budget_note"] = (
@@ -766,8 +816,8 @@ def collect(league_entry, me_user, state=None):
         "rivals[].dashboard bzw. rivals[].ranking."
     )
     new_state = {"listings": new_listing_state, "updated_at": stamp}
-    players_file = {"fetched_at": stamp, "players": universe,
-                    "note": league["player_universe_note"]}
+    players_file = {"fetched_at": stamp, "players": pool,
+                    "note": league["player_pool_note"]}
     return (league, market, squad, {"fetched_at": stamp, "rivals": rivals},
             players_file, new_state)
 
@@ -959,7 +1009,14 @@ def main():
     bd = league.get("budget_detail") or {}
     if bd:
         print(f"  Budget frei {bd.get('b')}, in Geboten gebunden {bd.get('pbaa')}")
-    print(f"  Spielerpool zusaetzlich: {len(players_file['players'])}")
+    print(f"  Spielerpool: {len(players_file['players'])} Spieler aus allen Vereinen")
+    bids = league.get("my_open_bids") or []
+    print(f"  Offene Gebote: {len(bids)}, gesamt {league.get('my_open_bids_total')}")
+    for b in bids[:5]:
+        print(f"    {b['player']} {b['my_bid']} ({b['bid_vs_mv_pct']}% zum Marktwert, "
+              f"{b['competing_offers']} Gebote gesamt)")
+    exact = [p for p in squad["players"] if p.get("purchase_price")]
+    print(f"  Echter Kaufpreis: {len(exact)}/{len(squad['players'])} Kaderspieler")
     r = league.get("rules") or {}
     print(f"  Ligaregeln: max {r.get('max_squad_size')} Spieler, "
           f"max {r.get('max_players_per_club')} pro Verein, "
