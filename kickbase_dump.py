@@ -1,777 +1,159 @@
 #!/usr/bin/env python3
 """
-Kickbase RAW DATA DUMP.
+One-off endpoint diagnostic.
 
-Philosophy: this script does NOT analyse anything. It logs into Kickbase,
-pulls every endpoint that carries useful signal, strips the noise, and
-publishes compact JSON to a public data repo. All interpretation happens later,
-in the Cowork briefing session.
+Two things are still missing from the daily dump and guessing has not
+worked: (a) transfer details — who bought whom for how much, (b) a
+reference list of the competition's best players.
 
-"Raw" here means un-interpreted, not un-filtered: image URLs, duplicate
-nesting and long historical tails get dropped so the files stay small
-enough to actually be read back. Every number that could inform a decision
-is kept.
+This script calls a batch of candidate endpoints and prints the RAW
+beginning of each response, so the actual shape can be read off instead of
+inferred. Run it once from the Actions tab, paste the log back.
 
-Required secrets:
-  KICKBASE_EMAIL, KICKBASE_PASSWORD, KICKBASE_LEAGUE_NAME
-Published to two places on purpose:
-  GIST_ID/GIST_TOKEN   - secret gist, the private primary source
-  DATA_REPO/DATA_TOKEN - public repo, the always-readable fallback
-The briefing tries the gist first and only falls back if that route is
-blocked, so the data stays private whenever possible without ever leaving
-the daily run without data.
+Needs: KICKBASE_EMAIL, KICKBASE_PASSWORD, KICKBASE_LEAGUE_NAME
 """
 
-import base64
-import hashlib
 import json
 import os
 import sys
-import time
-from datetime import datetime, timezone
 
 import requests
 
 BASE = "https://api.kickbase.com/v4"
-TIMEOUT = 25
-
-# Image/asset fields — pure bytes, zero decision value.
-NOISE_KEYS = {
-    "pim", "uim", "tim", "lim", "cpim", "f", "im", "fb",
-    "profile", "profileBig", "teamCover", "cover",
-}
-
-MV_HISTORY_DAYS = 21   # enough to see a trend, not a novel
-PERF_MATCHDAYS = 5     # recent form
-FORM_KEYS_MAX = 6      # numeric fields kept per matchday
-
+CHARS = 700          # per endpoint, keeps the log readable
 session = requests.Session()
-_probe_log = []
 
-
-# --------------------------------------------------------------------------
-# helpers
-# --------------------------------------------------------------------------
-
-def scalars(d):
-    """Keep only flat, meaningful values from a dict."""
-    if not isinstance(d, dict):
-        return {}
-    return {
-        k: v for k, v in d.items()
-        if not isinstance(v, (dict, list)) and k not in NOISE_KEYS
-    }
-
-
-def prune_deep(obj, _depth=0):
-    """Drop noise keys but KEEP nested structure.
-
-    scalars() is wrong for things like the activity feed, where the payload
-    that matters (which player, what price, who bought) sits in a nested
-    object — flattening leaves nothing but timestamps."""
-    if _depth > 6:
-        return None
-    if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            if k in NOISE_KEYS:
-                continue
-            if isinstance(v, (dict, list)):
-                sub = prune_deep(v, _depth + 1)
-                if sub:
-                    out[k] = sub
-            else:
-                out[k] = v
-        return out
-    if isinstance(obj, list):
-        return [x for x in (prune_deep(i, _depth + 1) for i in obj) if x]
-    return obj
-
-
-def find_longest_list(obj, _depth=0):
-    """Locate the main data array in a response of unknown shape."""
-    if _depth > 6:
-        return None
-    best = None
-    if isinstance(obj, list):
-        best = obj
-        # A list can still wrap a longer series (e.g. seasons -> matchdays).
-        for item in obj:
-            cand = find_longest_list(item, _depth + 1)
-            if cand is not None and len(cand) > len(best):
-                best = cand
-    elif isinstance(obj, dict):
-        for v in obj.values():
-            cand = find_longest_list(v, _depth + 1)
-            if cand is not None and (best is None or len(cand) > len(best)):
-                best = cand
-    return best
-
-
-def tail_series(payload, n):
-    """Last n entries of whatever time series this response carries,
-    reduced to flat values."""
-    series = find_longest_list(payload)
-    if not series:
-        return None
-    out = []
-    for item in series[-n:]:
-        if isinstance(item, dict):
-            out.append(scalars(item))
-        elif not isinstance(item, list):
-            out.append(item)
-    return out or None
-
-
-def compact_mv_history(payload, n):
-    """Market value history as a bare number sequence.
-
-    Writing out 21 {date, value} objects per player costs ~1 KB each and
-    blows up the file; the trend only needs the ordered values plus the
-    first date, which the reader can index by day."""
-    series = tail_series(payload, n)
-    if not series:
-        return None
-    values, first_date = [], None
-    for entry in series:
-        if not isinstance(entry, dict):
-            continue
-        val = entry.get("mv")
-        if val is None:
-            val = next((v for v in entry.values() if isinstance(v, (int, float))), None)
-        if val is None:
-            continue
-        values.append(val)
-        if first_date is None:
-            first_date = entry.get("dt") or entry.get("d") or next(
-                (v for v in entry.values() if isinstance(v, str)), None
-            )
-    if not values:
-        return None
-    return {"from": first_date, "days": len(values), "values": values}
-
-
-def compact_form(payload, n):
-    """Recent matchdays, numeric fields only."""
-    series = tail_series(payload, n)
-    if not series:
-        return None
-    out = []
-    for entry in series:
-        if not isinstance(entry, dict):
-            continue
-        nums = {
-            k: v for k, v in entry.items()
-            if isinstance(v, (int, float)) and not isinstance(v, bool)
-        }
-        if nums:
-            out.append(dict(list(nums.items())[:FORM_KEYS_MAX]))
-    return out or None
-
-
-# --------------------------------------------------------------------------
-# api
-# --------------------------------------------------------------------------
 
 def login(email, password):
     r = session.post(
         f"{BASE}/user/login",
         json={"em": email, "pass": password, "loy": False, "rep": {}},
         headers={"Content-Type": "application/json"},
-        timeout=TIMEOUT,
+        timeout=25,
     )
     if r.status_code != 200:
-        sys.exit(f"Login fehlgeschlagen ({r.status_code}): {r.text[:400]}")
+        sys.exit(f"Login fehlgeschlagen ({r.status_code})")
     data = r.json()
-    token = data.get("tkn") or data.get("token")
-    if not token:
-        sys.exit(f"Kein Token, Keys: {list(data.keys())}")
-    session.headers.update({"Authorization": f"Bearer {token}"})
-    return scalars(data.get("user") or {})
+    session.headers.update({"Authorization": f"Bearer {data['tkn']}"})
+    return data.get("user") or {}
 
 
-def try_get(path, note=""):
-    """GET without raising. Records the outcome so we learn what exists."""
+def show(path, label=""):
     try:
-        r = session.get(f"{BASE}{path}", timeout=TIMEOUT)
+        r = session.get(f"{BASE}{path}", timeout=25)
     except Exception as e:
-        _probe_log.append({"path": path, "status": "EXC", "note": note})
+        print(f"\n--- {path}\n    EXCEPTION {e}")
         return None
-    ok = r.status_code == 200
-    entry = {"path": path, "status": r.status_code, "ok": ok, "note": note}
-    _probe_log.append(entry)
-    if not ok:
+    print(f"\n--- {path}  [{r.status_code}] {label}")
+    if r.status_code != 200:
+        print(f"    {r.text[:150]}")
         return None
     try:
-        return r.json()
+        data = r.json()
     except Exception:
-        entry["ok"] = False
+        print(f"    (kein JSON) {r.text[:200]}")
         return None
-
-
-def find_league(name_query):
-    data = try_get("/leagues/selection", "league list")
-    if not data:
-        sys.exit("Liga-Liste nicht abrufbar.")
-    for entry in data.get("it", []):
-        if name_query.lower() in (entry.get("n") or "").lower():
-            return entry
-    avail = ", ".join(e.get("n", "?") for e in data.get("it", []))
-    sys.exit(f"Keine Liga passend zu '{name_query}'. Verfügbar: {avail}")
-
-
-# --------------------------------------------------------------------------
-# per-player enrichment
-# --------------------------------------------------------------------------
-
-STATUS_TEXT = {
-    0: "fit", 1: "verletzt", 2: "angeschlagen", 4: "Aufbautraining",
-    8: "gesperrt (Rot)", 16: "gesperrt (Gelb-Rot)", 32: "gesperrt (5. Gelbe)",
-    64: "nicht im Kader", 128: "nicht in der Liga", 256: "fehlt",
-}
-POSITION_TEXT = {1: "TW", 2: "ABW", 3: "MF", 4: "ST"}
-
-
-def derive_metrics(rec):
-    """Pre-compute the arithmetic the briefing would otherwise redo by hand.
-
-    These are facts, not judgements — the interpretation still happens in
-    the briefing. Computing them here removes a whole class of silent
-    arithmetic and field-mix-up errors."""
-    # Unambiguous display name so first/last names can't be recombined wrongly.
-    full = " ".join(
-        p for p in [str(rec.get("fn") or "").strip(), str(rec.get("n") or "").strip()] if p
-    )
-    if full:
-        rec["name"] = full
-    rec["position_text"] = POSITION_TEXT.get(rec.get("pos"), "?")
-    rec["status_text"] = STATUS_TEXT.get(rec.get("st"), f"unbekannt({rec.get('st')})")
-
-    ap, mv = rec.get("ap"), rec.get("mv")
-    if isinstance(ap, (int, float)) and isinstance(mv, (int, float)) and mv:
-        rec["eff_points_per_mio"] = round(ap / (mv / 1_000_000), 1)
-
-    hist = (rec.get("mv_history") or {}).get("values") or []
-    if len(hist) >= 2 and hist[-2]:
-        rec["mv_change_24h"] = hist[-1] - hist[-2]
-        rec["mv_change_24h_pct"] = round((hist[-1] / hist[-2] - 1) * 100, 2)
-    if len(hist) >= 8 and hist[-8]:
-        rec["mv_change_7d"] = hist[-1] - hist[-8]
-        rec["mv_change_7d_pct"] = round((hist[-1] / hist[-8] - 1) * 100, 2)
-    if len(hist) >= 3 and hist[0]:
-        rec["mv_change_period"] = hist[-1] - hist[0]
-        rec["mv_change_period_pct"] = round((hist[-1] / hist[0] - 1) * 100, 2)
-
-    form = rec.get("recent_form") or []
-    if form:
-        mins = [f.get("mp") for f in form if isinstance(f.get("mp"), (int, float))]
-        pts = [f.get("p") for f in form if isinstance(f.get("p"), (int, float))]
-        if mins:
-            rec["minutes_last_matchdays"] = sum(mins)
-            rec["appearances_last_matchdays"] = sum(1 for m in mins if m > 0)
-            rec["matchdays_counted"] = len(mins)
-        if pts:
-            rec["points_recent_avg"] = round(sum(pts) / len(pts), 1)
-
-    # A player with zero minutes across every recorded matchday is not
-    # buyable regardless of what his status flag claims.
-    if rec.get("matchdays_counted") and rec.get("appearances_last_matchdays") == 0:
-        rec["no_recent_appearances"] = True
-
-    return rec
-
-
-def enrich_player(lid, pid, base_fields):
-    """Base entry + detail + recent market value trend + recent form."""
-    rec = dict(base_fields)
-
-    detail = try_get(f"/leagues/{lid}/players/{pid}", "detail")
-    if detail:
-        for k, v in scalars(detail).items():
-            rec.setdefault(k, v)
-
-    hist = try_get(f"/leagues/{lid}/players/{pid}/marketvalue/92", "mv history")
-    if hist:
-        compact = compact_mv_history(hist, MV_HISTORY_DAYS)
-        if compact:
-            rec["mv_history"] = compact
-
-    perf = try_get(f"/leagues/{lid}/players/{pid}/performance", "performance")
-    if perf:
-        compact = compact_form(perf, PERF_MATCHDAYS)
-        if compact:
-            rec["recent_form"] = compact
-
-    return derive_metrics(rec)
-
-
-def player_base(p, include_market_fields=False):
-    """Flatten a market/squad entry, keeping the owner's name."""
-    out = scalars(p)
-    owner = p.get("u")
-    if isinstance(owner, dict):
-        out["owner_id"] = owner.get("i")
-        out["owner_name"] = owner.get("n")
-    return out
-
-
-# --------------------------------------------------------------------------
-# collection
-# --------------------------------------------------------------------------
-
-def collect(league_entry, me_user):
-    lid = league_entry["i"]
-    cpi = league_entry.get("cpi", "1")
-    stamp = datetime.now(timezone.utc).isoformat()
-
-    # ---- league level ----
-    league = {
-        "fetched_at": stamp,
-        "league": scalars(league_entry),
-        "me_user": me_user,
-        "me": scalars(try_get(f"/leagues/{lid}/me", "own status") or {}),
-        "overview": scalars(try_get(f"/leagues/{lid}/overview", "overview") or {}),
-    }
-
-    # Fetched first: the tid -> club name map is needed by the activity feed
-    # and by every player row further down.
-    team_names = {}
-    comp_rank = try_get(f"/competitions/{cpi}/ranking", "competition ranking")
-    if comp_rank and isinstance(comp_rank.get("it"), list):
-        table_rows = [scalars(t) for t in comp_rank["it"]]
-        league["bundesliga_table"] = table_rows
-        for t in table_rows:
-            if t.get("tid") and t.get("tn"):
-                team_names[str(t["tid"])] = t["tn"]
-        league["team_names"] = team_names
-
-    ranking = try_get(f"/leagues/{lid}/ranking", "table")
-    if ranking:
-        rows = [
-            {**scalars(u), "matchday_points": u.get("lp")}
-            for u in (ranking.get("us") or [])
-        ]
-        league["ranking"] = rows
-
-        # Before the first matchday every season score is zero. Every points
-        # figure in this dump then describes LAST season, not current form —
-        # a distinction that silently turns "efficiency" into nostalgia.
-        season_points = [
-            r.get("sp") for r in rows if isinstance(r.get("sp"), (int, float))
-        ]
-        started = any(sp > 0 for sp in season_points) if season_points else None
-        league["season_started"] = started
-        if started is False:
-            league["season_warning"] = (
-                "Der erste Spieltag dieser Saison wurde noch nicht gespielt. "
-                "Alle Punktwerte (p, ap, points_recent_avg, recent_form, "
-                "top_players_reference) stammen aus der VORSAISON und sagen "
-                "nichts ueber die aktuelle Form oder Rolle im Team. "
-                "Vereinswechsel, neue Trainer und Kaderrollen sind darin nicht "
-                "abgebildet - Effizienzwerte deshalb nur als grober Anhaltspunkt "
-                "verwenden und Einsatzchancen ueber aktuelle News pruefen."
-            )
-
-    # Feed shape is known from the endpoint probe: {"af": [ {..,"data":{..}} ]}.
-    # Access it explicitly — the "longest list" heuristic silently returned
-    # the wrong list here and stripped every entry down to its timestamp.
-    # Type 15 carries the actual transfers: {"byr": buyer, "pn": player,
-    # "trp": price paid}. Pull a deep page so the buying patterns of every
-    # rival become visible, then separate the streams.
-    activity = try_get(f"/leagues/{lid}/activitiesFeed?max=200", "activity feed")
-    if activity:
-        items = activity.get("af")
-        if not isinstance(items, list):
-            items = find_longest_list(activity) or []
-
-        transfers, mv_moves, other = [], [], []
-        for entry in items:
-            if not isinstance(entry, dict):
-                continue
-            etype = entry.get("t")
-            payload = entry.get("data") if isinstance(entry.get("data"), dict) else {}
-            clean = {
-                k: v for k, v in payload.items()
-                if k not in NOISE_KEYS and not isinstance(v, (dict, list))
-            }
-            player = payload.get("pn") or " ".join(
-                p for p in [str(payload.get("fn") or "").strip(),
-                            str(payload.get("ln") or "").strip()] if p
-            ) or None
-
-            if etype == 15:
-                buyer = payload.get("byr")
-                seller = payload.get("slr") or payload.get("sen")
-                # A type-15 event without a buyer is a sale back to Kickbase,
-                # not a purchase by nobody. Labelling it wrong produced
-                # "None kauft Malatini" in the log.
-                if buyer:
-                    kind = "kauf"
-                elif seller:
-                    kind = "verkauf"
-                else:
-                    kind = "verkauf_an_kickbase"
-                transfers.append({
-                    "at": entry.get("dt"),
-                    "kind": kind,
-                    "player": player,
-                    "player_id": payload.get("pi"),
-                    "team": team_names.get(str(payload.get("tid"))),
-                    "buyer": buyer,
-                    "seller": seller,
-                    "price": payload.get("trp"),
-                    "raw": clean,
-                })
-            elif etype == 3:
-                mv_moves.append({
-                    "at": entry.get("dt"),
-                    "player": player,
-                    "player_id": payload.get("pi"),
-                    "market_value": payload.get("mv"),
-                })
-            else:
-                other.append({"at": entry.get("dt"), "type": etype, "data": clean})
-
-        league["activity_transfers"] = transfers[:80]
-        league["activity_market_moves"] = mv_moves[:30]
-        league["activity_other"] = other[:15]
-
-        # Deterministic buying profile per manager — who spends, how much,
-        # how often. Facts only; the reading of them belongs in the briefing.
-        profiles = {}
-        for t in transfers:
-            if t.get("kind") != "kauf":
-                continue
-            buyer, price = t.get("buyer"), t.get("price")
-            if not buyer:
-                continue
-            prof = profiles.setdefault(buyer, {
-                "purchases": 0, "total_spent": 0, "prices": [], "players": [],
-            })
-            prof["purchases"] += 1
-            if isinstance(price, (int, float)):
-                prof["total_spent"] += price
-                prof["prices"].append(price)
-            if t.get("player"):
-                prof["players"].append(t["player"])
-        for buyer, prof in profiles.items():
-            prices = prof.pop("prices")
-            prof["players"] = prof["players"][:12]
-            if prices:
-                prof["avg_price"] = round(sum(prices) / len(prices))
-                prof["max_price"] = max(prices)
-                prof["min_price"] = min(prices)
-        league["transfers_by_buyer"] = profiles
-
-        league["activity_types_seen"] = sorted(
-            {e.get("t") for e in items if isinstance(e, dict) and e.get("t") is not None}
-        )
-        league["activity_note"] = (
-            "activity_transfers = Transferereignisse (type 15) mit Feld kind: "
-            "'kauf' (Kaeufer in buyer), 'verkauf' (Verkaeufer in seller) oder "
-            "'verkauf_an_kickbase' (kein Gegenueber). price = gezahlter Betrag. "
-            "activity_market_moves = reine Marktwert-Aenderungen (type 3). "
-            "activity_other = Sonstiges, z.B. type 22 = Tagesbonus (bn = Betrag). "
-            "transfers_by_buyer zaehlt nur echte Kaeufe."
-        )
-
-    lineup = try_get(f"/leagues/{lid}/lineup", "lineup")
-    if lineup:
-        league["lineup"] = scalars(lineup)
-        lu_players = find_longest_list(lineup) or []
-        league["lineup_players"] = [scalars(p) for p in lu_players[:20]]
-
-    fixtures = try_get(f"/competitions/{cpi}/matchdays", "fixtures")
-    if fixtures:
-        days = find_longest_list(fixtures) or []
-        # Only the matchdays around now matter for a daily briefing.
-        league["matchdays"] = [scalars(d) for d in days[:3]]
-
-    # Top scorers of the competition — shape is {"it":[{pi,n,tid,p,pos,...}]}.
-    pool = try_get(f"/competitions/{cpi}/players", "top players")
-    if pool:
-        entries = pool.get("it")
-        if not isinstance(entries, list):
-            entries = find_longest_list(pool) or []
-        flat = []
-        for p in entries:
-            rec = scalars(p)
-            if team_names.get(str(rec.get("tid"))):
-                rec["team"] = team_names[str(rec["tid"])]
-            rec["position_text"] = POSITION_TEXT.get(rec.get("pos"), "?")
-            flat.append(rec)
-        flat.sort(key=lambda p: p.get("p") if isinstance(p.get("p"), (int, float)) else 0,
-                  reverse=True)
-        league["top_players_reference"] = flat[:30]
-        league["top_players_note"] = (
-            "Beste Spieler des Wettbewerbs nach Gesamtpunkten (p) als Vergleichsmassstab."
-        )
-
-    # ---- market (with per-player enrichment) ----
-    market_raw = try_get(f"/leagues/{lid}/market", "market") or {}
-    market_players = []
-    for p in (market_raw.get("it") or []):
-        pid = p.get("i")
-        base = player_base(p, include_market_fields=True)
-        rec = enrich_player(lid, pid, base) if pid else base
-        if team_names.get(str(rec.get("tid"))):
-            rec["team"] = team_names[str(rec["tid"])]
-        market_players.append(rec)
-    market = {
-        "fetched_at": stamp,
-        "market_closed": market_raw.get("c"),
-        "players": market_players,
-    }
-
-    # ---- own squad (with per-player enrichment) ----
-    # Players I listed for sale myself show up on the market owned by me.
-    my_uid = me_user.get("i") or me_user.get("id")
-    my_listings = {}
-    for p in market_players:
-        if my_uid and str(p.get("owner_id")) == str(my_uid):
-            my_listings[str(p.get("i"))] = p.get("prc")
-
-    squad_raw = try_get(f"/leagues/{lid}/squad", "own squad") or {}
-    squad_players = []
-    for p in (squad_raw.get("it") or []):
-        pid = p.get("i")
-        base = player_base(p)
-        rec = enrich_player(lid, pid, base) if pid else base
-        if team_names.get(str(rec.get("tid"))):
-            rec["team"] = team_names[str(rec["tid"])]
-        if str(pid) in my_listings:
-            rec["listed_by_me"] = True
-            rec["my_asking_price"] = my_listings[str(pid)]
-        squad_players.append(rec)
-    squad = {
-        "fetched_at": stamp,
-        "players": squad_players,
-        "listed_by_me_count": len(my_listings),
-        "note": "listed_by_me=true bedeutet: von Kai selbst zum Verkauf gestellt.",
-    }
-
-    # ---- rivals (squad composition only, no deep history) ----
-    rivals = []
-    for u in (ranking or {}).get("us", []) or []:
-        uid = u.get("i")
-        if not uid:
-            continue
-        rec = {"user_id": uid, "name": u.get("n"), "ranking": scalars(u)}
-        rsquad = try_get(f"/leagues/{lid}/managers/{uid}/squad", "rival squad")
-        if rsquad:
-            rec["squad"] = [scalars(p) for p in (find_longest_list(rsquad) or [])]
-        dash = try_get(f"/leagues/{lid}/managers/{uid}/dashboard", "rival dashboard")
-        if dash:
-            rec["dashboard"] = scalars(dash)
-        rivals.append(rec)
-
-    return league, market, squad, {"fetched_at": stamp, "rivals": rivals}
-
-
-# --------------------------------------------------------------------------
-# output
-# --------------------------------------------------------------------------
-
-def push_gist(gist_id, token, files_dict):
-    """Write all data files into the secret gist in one PATCH."""
-    r = requests.patch(
-        f"https://api.github.com/gists/{gist_id}",
-        json={"files": {n: {"content": c} for n, c in files_dict.items()}},
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-        },
-        timeout=60,
-    )
-    if r.status_code == 200:
-        return True, None
-    return False, f"status={r.status_code} {r.text[:200]}"
-
-
-def blob_sha(content_str):
-    """Git's own hash for a blob — lets us prove a write actually landed."""
-    data = content_str.encode("utf-8")
-    return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
-
-
-def put_file(repo, token, path, content_str, attempts=3):
-    """Create or update one file in the public data repo, and VERIFY it.
-
-    A 200 from the contents API is not proof: a run once reported "5/5
-    files written" while only the smallest file actually changed. So the
-    blob hash GitHub reports back is compared against the hash of what we
-    sent, and a stale-sha conflict is retried with a freshly read sha."""
-    api = f"https://api.github.com/repos/{repo}/contents/{path}"
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/vnd.github+json",
-    }
-    want = blob_sha(content_str)
-    encoded = base64.b64encode(content_str.encode("utf-8")).decode("ascii")
-    last_err = None
-
-    for attempt in range(1, attempts + 1):
-        sha = None
-        r = requests.get(api, headers=headers, timeout=TIMEOUT)
-        if r.status_code == 200:
-            current = r.json()
-            if current.get("sha") == want:
-                return True, None          # already identical, nothing to do
-            sha = current.get("sha")
-        elif r.status_code not in (404,):
-            last_err = f"GET {r.status_code} {r.text[:120]}"
-
-        body = {
-            "message": f"update {datetime.now(timezone.utc).isoformat()}",
-            "content": encoded,
-        }
-        if sha:
-            body["sha"] = sha
-
-        r = requests.put(api, headers=headers, json=body, timeout=90)
-        if r.status_code in (200, 201):
-            got = (r.json().get("content") or {}).get("sha")
-            if got == want:
-                return True, None
-            last_err = f"geschrieben, aber Hash weicht ab (erwartet {want[:8]}, bekam {str(got)[:8]})"
-        elif r.status_code == 409:
-            last_err = "409 Konflikt (sha veraltet), neuer Versuch"
-            continue
-        else:
-            last_err = f"PUT {r.status_code} {r.text[:150]}"
-
-        if attempt < attempts:
-            time.sleep(1.5 * attempt)
-
-    return False, last_err or "unbekannter Fehler"
+    if isinstance(data, dict):
+        print(f"    KEYS: {list(data.keys())}")
+        for k, v in data.items():
+            if isinstance(v, list):
+                print(f"    '{k}' ist Liste mit {len(v)} Eintraegen")
+    raw = json.dumps(data, ensure_ascii=False)
+    print(f"    {raw[:CHARS]}")
+    return data
 
 
 def main():
     email = os.environ["KICKBASE_EMAIL"]
     password = os.environ["KICKBASE_PASSWORD"]
     league_name = os.environ.get("KICKBASE_LEAGUE_NAME", "suanaclub")
-    data_repo = os.environ.get("DATA_REPO")
-    data_token = os.environ.get("DATA_TOKEN")
 
-    me_user = login(email, password)
-    league_entry = find_league(league_name)
-    league, market, squad, rivals = collect(league_entry, me_user)
+    login(email, password)
 
-    failed = [e for e in _probe_log if not e.get("ok")]
-    probe = {
-        "fetched_at": league["fetched_at"],
-        "endpoints_ok": len(_probe_log) - len(failed),
-        "failed": [{"path": e["path"], "status": e["status"]} for e in failed][:40],
-    }
+    sel = session.get(f"{BASE}/leagues/selection", timeout=25).json()
+    lid = cpi = None
+    for e in sel.get("it", []):
+        if league_name.lower() in (e.get("n") or "").lower():
+            lid, cpi = e["i"], e.get("cpi", "1")
+    if not lid:
+        sys.exit("Liga nicht gefunden")
+    print(f"Liga-ID {lid}, Wettbewerb {cpi}")
 
-    files = {
-        "league.json": league,
-        "market.json": market,
-        "squad.json": squad,
-        "rivals.json": rivals,
-        "probe.json": probe,
-    }
+    print("\n\n=========== A) TRANSFER-DETAILS ===========")
+    feed = show(f"/leagues/{lid}/activitiesFeed", "Standard-Feed")
 
-    print("=== ENDPOINTS ===")
-    print(f"  {probe['endpoints_ok']} OK, {len(failed)} fehlgeschlagen")
-    for e in failed[:15]:
-        print(f"  {e['status']} {e['path']}")
+    # If the feed only carries stubs, the detail may hang off the entry id.
+    first_id = None
+    if isinstance(feed, dict):
+        for v in feed.values():
+            if isinstance(v, list) and v and isinstance(v[0], dict):
+                first_id = v[0].get("i")
+                break
+    if first_id:
+        show(f"/leagues/{lid}/activitiesFeed/{first_id}", "Detail zu erstem Eintrag")
 
-    # Self-check: these two silently emptied themselves before and nobody
-    # noticed until the briefing came out hollow. Print proof, every run.
-    print("\n=== INHALTS-KONTROLLE ===")
-    moves = league.get("activity_market_moves") or []
-    others = league.get("activity_other") or []
-    print(f"  Marktwert-Ereignisse: {len(moves)}, Sonstiges: {len(others)}")
-    if moves:
-        m = moves[0]
-        print(f"    zuletzt: {m.get('player')} -> {m.get('market_value')}")
-    print(f"  Feed-Typen: {league.get('activity_types_seen')}")
-    known = {3, 15, 22}
-    unknown = [t for t in (league.get("activity_types_seen") or []) if t not in known]
-    if unknown:
-        print(f"    unbekannte Typen {unknown} - Beispiele:")
-        for o in others:
-            if o.get("type") in unknown:
-                print(f"      Typ {o['type']}: {json.dumps(o, ensure_ascii=False)[:180]}")
-    trs = league.get("activity_transfers") or []
-    print(f"  Transfers (type 15): {len(trs)}")
-    for t in trs[:4]:
-        if t.get("kind") == "kauf":
-            what = f"{t.get('buyer')} kauft {t.get('player')}"
-        elif t.get("kind") == "verkauf":
-            what = f"{t.get('seller')} verkauft {t.get('player')}"
-        else:
-            what = f"{t.get('player')} an Kickbase verkauft"
-        print(f"    {t.get('at')} {what} fuer {t.get('price')}")
-    profs = league.get("transfers_by_buyer") or {}
-    print(f"  Kaeuferprofile: {len(profs)}")
-    for name, p in list(profs.items())[:5]:
-        print(f"    {name}: {p['purchases']} Kaeufe, {p['total_spent']} gesamt, "
-              f"Schnitt {p.get('avg_price')}")
+    for path, label in [
+        (f"/leagues/{lid}/activitiesFeed?max=50", "mit max-Parameter"),
+        (f"/leagues/{lid}/activitiesFeed?start=0&max=50", "mit start+max"),
+        (f"/leagues/{lid}/activitiesFeed/transfers", "Transfer-Filter"),
+        (f"/leagues/{lid}/transfers", "Transfers direkt"),
+        (f"/leagues/{lid}/market/transfers", "Markt-Transfers"),
+        (f"/leagues/{lid}/transfermarket", "Transfermarkt"),
+        (f"/leagues/{lid}/activity", "Activity"),
+        (f"/leagues/{lid}/feed", "Feed alt"),
+    ]:
+        show(path, label)
 
-    started = league.get("season_started")
-    print(f"  Saison gestartet: {started}"
-          + ("  -> Punkte stammen aus der VORSAISON" if started is False else ""))
+    print("\n\n=========== B) BESTE SPIELER ===========")
+    for path, label in [
+        (f"/competitions/{cpi}/players", "wie bisher genutzt"),
+        (f"/competitions/{cpi}/players?start=0", "mit start"),
+        (f"/competitions/{cpi}/best", "best"),
+        (f"/competitions/{cpi}/best?position=0", "best mit Position"),
+        (f"/competitions/{cpi}/ranking", "ranking"),
+        (f"/competitions/{cpi}/playercenter", "playercenter"),
+        (f"/competitions/{cpi}/scorers", "scorers"),
+        (f"/competitions/{cpi}", "Wettbewerb-Wurzel"),
+    ]:
+        show(path, label)
 
-    tops = league.get("top_players_reference") or []
-    print(f"  Top-Spieler: {len(tops)} Eintraege")
-    if tops:
-        t = tops[0]
-        print(f"    Bester: {t.get('n')} ({t.get('team', t.get('tid'))}) {t.get('p')} Punkte")
-    else:
-        print("    WARNUNG: Referenzliste leer")
+    print("\n\n=========== C) OFFENE GEBOTE ===========")
+    # Which of my own bids are outstanding, and how much budget they tie up.
+    market = show(f"/leagues/{lid}/market", "Markt (Feld ofc = Anzahl Gebote?)")
+    first_pid = None
+    if isinstance(market, dict) and isinstance(market.get("it"), list):
+        for p in market["it"]:
+            if p.get("ofc"):
+                first_pid = p.get("i")
+                break
+        first_pid = first_pid or (market["it"][0].get("i") if market["it"] else None)
+    if first_pid:
+        for path, label in [
+            (f"/leagues/{lid}/market/{first_pid}/offers", "Gebote zu einem Spieler"),
+            (f"/leagues/{lid}/players/{first_pid}/offers", "Gebote alt"),
+        ]:
+            show(path, label)
+    for path, label in [
+        (f"/leagues/{lid}/me/offers", "eigene Gebote"),
+        (f"/leagues/{lid}/myoffers", "myoffers"),
+        (f"/leagues/{lid}/market/myoffers", "market myoffers"),
+        (f"/leagues/{lid}/me/transfers", "eigene Transfers"),
+        (f"/leagues/{lid}/me/budget", "Budgetdetails"),
+    ]:
+        show(path, label)
 
-    print(f"  Vereinsnamen zugeordnet: {len(league.get('team_names') or {})}")
-    listed = [p for p in squad['players'] if p.get('listed_by_me')]
-    print(f"  Von dir zum Verkauf gelistet: {len(listed)}"
-          + (f" ({', '.join(p.get('name', '?') for p in listed)})" if listed else ""))
-    sample = next((p for p in market['players'] if p.get('eff_points_per_mio')), None)
-    if sample:
-        print(f"  Kennzahlen-Beispiel: {sample.get('name')} "
-              f"{sample.get('eff_points_per_mio')} Pkt/Mio, "
-              f"24h {sample.get('mv_change_24h_pct')}%")
-
-    print("\n=== DATEIGROESSEN ===")
-    rendered = {}
-    total = 0
-    for name, payload in files.items():
-        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        rendered[name] = content
-        total += len(content)
-        flag = "  <-- ZU GROSS" if len(content) > 200_000 else ""
-        print(f"  {name}: {len(content):>8} Zeichen{flag}")
-    print(f"  gesamt:      {total} Zeichen")
-    print(f"  Marktspieler: {len(market['players'])}, Kader: {len(squad['players'])}, "
-          f"Rivalen: {len(rivals['rivals'])}")
-
-    # Two destinations on purpose: the secret gist keeps the data private
-    # when the briefing can reach it, the public repo guarantees the
-    # briefing can always read *something* if that route is blocked.
-    print("\n=== UPLOAD ===")
-
-    gist_id = os.environ.get("GIST_ID")
-    gist_token = os.environ.get("GIST_TOKEN")
-    if gist_id and gist_token:
-        ok, err = push_gist(gist_id, gist_token, rendered)
-        print("  Gist (privat):      OK" if ok else f"  Gist (privat):      FAIL {err}")
-    else:
-        print("  Gist (privat):      uebersprungen (GIST_ID/GIST_TOKEN fehlen)")
-
-    if data_repo and data_token:
-        results = []
-        for name, content in rendered.items():
-            ok, err = put_file(data_repo, data_token, f"data/{name}", content)
-            results.append((name, ok, err))
-            print(f"    {'OK  ' if ok else 'FAIL'} data/{name} "
-                  f"({len(content)} Zeichen)" + (f" - {err}" if err else ""))
-        good = sum(1 for _, ok, _ in results if ok)
-        print(f"  Repo (oeffentlich): {good}/{len(results)} Dateien verifiziert")
-        if good < len(results):
-            print("  ACHTUNG: nicht alle Dateien im Repo aktualisiert - "
-                  "das Briefing liest sonst veraltete Daten!")
-    else:
-        print("  Repo (oeffentlich): uebersprungen (DATA_REPO/DATA_TOKEN fehlen)")
+    print("\n\n=========== D) ALLE BUNDESLIGASPIELER ===========")
+    # /competitions/1/players returns only 25 (top scorers). Find the full pool.
+    for path, label in [
+        (f"/competitions/{cpi}/players?start=0&max=500", "mit max"),
+        (f"/competitions/{cpi}/players?page=1", "mit page"),
+        (f"/competitions/{cpi}/playersearch", "playersearch"),
+        (f"/competitions/{cpi}/search?t=a", "search"),
+        (f"/leagues/{lid}/players", "Liga-Spielerpool"),
+        (f"/leagues/{lid}/players?start=0&max=500", "Liga-Pool mit max"),
+        (f"/competitions/{cpi}/teams/2/players", "Kader eines Vereins (Bayern)"),
+    ]:
+        show(path, label)
 
 
 if __name__ == "__main__":
