@@ -639,6 +639,15 @@ def collect(league_entry, me_user, state=None):
         "fetched_at": stamp,
         "market_closed": market_raw.get("c"),
         "players": market_players,
+        "offers_note": (
+            "WICHTIG: ofc und offers zeigen NUR die eigenen Gebote. Kickbase ist "
+            "eine VERDECKTE Auktion - fremde Gebote sind nicht sichtbar und "
+            "stehen nirgends in diesen Daten. ofc=1 heisst 'ich habe ein Gebot "
+            "abgegeben', NICHT 'ein Konkurrent bietet mit'. ofc=0 heisst nur, "
+            "dass ich selbst kein Gebot habe. Die Konkurrenz laesst sich "
+            "ausschliesslich indirekt schaetzen (Marktwerttrend, Attraktivitaet "
+            "des Spielers, Bietverhalten der Mitspieler in transfers_by_buyer)."
+        ),
     }
 
     # ---- own squad (with per-player enrichment) ----
