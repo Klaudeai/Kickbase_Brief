@@ -347,7 +347,34 @@ def player_base(p, include_market_fields=False):
 # collection
 # --------------------------------------------------------------------------
 
-def collect(league_entry, me_user, state=None):
+def carry_over(prev_players, rec):
+    """Reuse expensive fields from the last full run.
+
+    A light run skips the per-player detail/history/performance calls (three
+    requests per player), so those values are lifted from the previous dump.
+    They change slowly; the volatile numbers come fresh from the listing."""
+    old = prev_players.get(str(rec.get("i")))
+    if not old:
+        return rec
+    for key in ("mv_history", "recent_form", "ap", "p", "points_recent_avg",
+                "minutes_last_matchdays", "appearances_last_matchdays",
+                "matchdays_counted", "no_recent_appearances",
+                "purchase_price", "purchased_at", "acquired",
+                "owner_history_count"):
+        if key not in rec and key in old:
+            rec[key] = old[key]
+    return rec
+
+
+def index_by_id(payload):
+    return {
+        str(p.get("i")): p
+        for p in ((payload or {}).get("players") or [])
+        if p.get("i")
+    }
+
+
+def collect(league_entry, me_user, state=None, mode="full", prev=None):
     lid = league_entry["i"]
     cpi = league_entry.get("cpi", "1")
     now = datetime.now(timezone.utc)
@@ -355,6 +382,10 @@ def collect(league_entry, me_user, state=None):
     state = state if isinstance(state, dict) else {}
     listing_state = state.get("listings") or {}
     new_listing_state = {}
+    light = mode == "light"
+    prev = prev or {}
+    prev_market = index_by_id(prev.get("market"))
+    prev_squad = index_by_id(prev.get("squad"))
 
     # ---- league level ----
     league = {
@@ -452,7 +483,7 @@ def collect(league_entry, me_user, state=None):
     items = []
     seen_ids = set()
     cutoff = now - timedelta(days=ACTIVITY_WINDOW_DAYS)
-    for page in range(ACTIVITY_MAX_PAGES):
+    for page in range(1 if light else ACTIVITY_MAX_PAGES):
         chunk = try_get(
             f"/leagues/{lid}/activitiesFeed?start={page * 200}&max=200",
             f"activity feed p{page}",
@@ -606,7 +637,10 @@ def collect(league_entry, me_user, state=None):
     for p in (market_raw.get("it") or []):
         pid = p.get("i")
         base = player_base(p, include_market_fields=True)
-        rec = enrich_player(lid, pid, base) if pid else base
+        if light:
+            rec = derive_metrics(carry_over(prev_market, base))
+        else:
+            rec = enrich_player(lid, pid, base) if pid else base
         if team_names.get(str(rec.get("tid"))):
             rec["team"] = team_names[str(rec["tid"])]
 
@@ -708,7 +742,10 @@ def collect(league_entry, me_user, state=None):
     for p in squad_entries:
         pid = p.get("i")
         base = player_base(p)
-        rec = enrich_player(lid, pid, base) if pid else base
+        if light:
+            rec = derive_metrics(carry_over(prev_squad, base))
+        else:
+            rec = enrich_player(lid, pid, base) if pid else base
         if team_names.get(str(rec.get("tid"))):
             rec["team"] = team_names[str(rec["tid"])]
         rec["listed_by_me"] = str(pid) in my_listings
@@ -726,7 +763,7 @@ def collect(league_entry, me_user, state=None):
 
         # The transfer history is authoritative: it names every owner and the
         # price paid, so "bought" vs "assigned at draft" stops being a guess.
-        hist = try_get(
+        hist = None if light else try_get(
             f"/leagues/{lid}/players/{pid}/transferhistory", "transfer history"
         )
         entries = (hist or {}).get("it") or []
@@ -754,7 +791,7 @@ def collect(league_entry, me_user, state=None):
 
     # ---- rivals (squad composition only, no deep history) ----
     rivals = []
-    for u in (ranking or {}).get("us", []) or []:
+    for u in ([] if light else ((ranking or {}).get("us", []) or [])):
         uid = u.get("i")
         if not uid:
             continue
@@ -773,6 +810,11 @@ def collect(league_entry, me_user, state=None):
     # the earlier guesswork of stitching a pool together from sightings.
     pool = []
     owner_by_pid = {}
+    if light:
+        league["player_pool_note"] = "Schnelllauf - Spielerpool unveraendert vom letzten Volllauf."
+    else:
+        pass
+
     for p in market_players:
         if p.get("owner_name"):
             owner_by_pid[str(p.get("i"))] = p["owner_name"]
@@ -787,7 +829,7 @@ def collect(league_entry, me_user, state=None):
     covered = {str(p.get("i")) for p in market_players} | {
         str(p.get("i")) for p in squad_players
     }
-    for tid, tname in team_names.items():
+    for tid, tname in ({} if light else team_names).items():
         prof = try_get(f"/competitions/{cpi}/teams/{tid}/teamprofile", "team squad")
         for p in ((prof or {}).get("it") or []):
             rec = derive_metrics(scalars(p))
@@ -801,7 +843,7 @@ def collect(league_entry, me_user, state=None):
     # Market value history is the single most useful field, but 450 extra
     # calls would bloat runtime and file size. Fetch it for the players that
     # are not already covered elsewhere, prioritised by market value.
-    need = [p for p in pool if str(p.get("i")) not in covered]
+    need = [] if light else [p for p in pool if str(p.get("i")) not in covered]
     need.sort(key=lambda p: p.get("mv") or 0, reverse=True)
     histories = {}
     for p in need[:UNIVERSE_MAX]:
@@ -813,7 +855,8 @@ def collect(league_entry, me_user, state=None):
             p["mv_history"] = compact
             derive_metrics(p)
 
-    league["player_pool_note"] = (
+    if not light:
+        league["player_pool_note"] = (
         f"{len(pool)} Spieler aus allen {len(team_names)} Vereinskadern "
         f"(teamprofile). mv_history liegt fuer Markt- und Kaderspieler in den "
         f"jeweiligen Dateien und zusaetzlich fuer die {len(histories)} "
@@ -936,10 +979,23 @@ def main():
 
     me_user = login(email, password)
     league_entry = find_league(league_name)
+    mode = (os.environ.get("DUMP_MODE") or "full").strip().lower()
+    if mode not in ("full", "light"):
+        mode = "full"
     prior_state = get_repo_file(data_repo, data_token, "data/_state.json")
+    prev = {}
+    if mode == "light":
+        prev = {
+            "market": get_repo_file(data_repo, data_token, "data/market.json"),
+            "squad": get_repo_file(data_repo, data_token, "data/squad.json"),
+        }
+        print(f"Schnelllauf: {len(index_by_id(prev['market']))} Marktspieler und "
+              f"{len(index_by_id(prev['squad']))} Kaderspieler aus dem letzten "
+              f"Volllauf uebernommen")
     league, market, squad, rivals, players_file, new_state = collect(
-        league_entry, me_user, prior_state
+        league_entry, me_user, prior_state, mode=mode, prev=prev
     )
+    league["dump_mode"] = mode
 
     failed = [e for e in _probe_log if not e.get("ok")]
     probe = {
@@ -957,7 +1013,11 @@ def main():
         "probe.json": probe,
         "_state.json": new_state,
     }
+    if mode == "light":
+        for skip in ("rivals.json", "players.json"):
+            files.pop(skip, None)
 
+    print(f"=== MODUS: {mode.upper()} ===")
     print("=== ENDPOINTS ===")
     print(f"  {probe['endpoints_ok']} OK, {len(failed)} fehlgeschlagen")
     for e in failed[:15]:
