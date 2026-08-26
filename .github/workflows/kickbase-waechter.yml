@@ -1,0 +1,75 @@
+name: Kickbase Waechter (holt ausgefallene Laeufe nach)
+
+on:
+  schedule:
+    # Versetzt zum Schnellabruf (Minute 3 und 33). Faellt einer von beiden
+    # Cron-Terminen aus, springt der andere Job 15 Minuten spaeter ein.
+    # Beide muessten gleichzeitig ausfallen, damit eine echte Luecke bleibt.
+    - cron: "18,48 * * * *"
+  workflow_dispatch: {}
+
+concurrency:
+  group: kickbase-dump
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Alter der Marktdaten pruefen
+        id: age
+        env:
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: |
+          set -u
+          if [ -z "${DATA_REPO:-}" ] || [ -z "${DATA_TOKEN:-}" ]; then
+            echo "Kein DATA_REPO/DATA_TOKEN gesetzt."
+            echo "stale=no" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          HEAD=$(curl -fsSL \
+            -H "Authorization: Bearer ${DATA_TOKEN}" \
+            -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/${DATA_REPO}/contents/data/market.json" \
+            2>/dev/null | head -c 300 || true)
+          TS=$(printf '%s' "$HEAD" | grep -o '"fetched_at":"[^"]*"' | head -1 | cut -d'"' -f4)
+
+          if [ -z "$TS" ]; then
+            echo "Kein Zeitstempel lesbar, sicherheitshalber nachholen."
+            echo "stale=yes" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          AGE=$(( $(date +%s) - $(date -d "$TS" +%s) ))
+          echo "Marktdaten sind $((AGE/60)) Minuten alt (${TS})"
+          # Planmaessig sind sie hier hoechstens 15 Minuten alt. Ab 25 Minuten
+          # ist ein Schnellabruf ausgefallen.
+          if [ "$AGE" -gt 1500 ]; then
+            echo "stale=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "stale=no" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@v4
+        if: steps.age.outputs.stale == 'yes'
+      - uses: actions/setup-python@v5
+        if: steps.age.outputs.stale == 'yes'
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        if: steps.age.outputs.stale == 'yes'
+        run: pip install -r requirements.txt
+      - name: Schnellabruf nachholen
+        if: steps.age.outputs.stale == 'yes'
+        env:
+          DUMP_MODE: light
+          KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
+          KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
+          KICKBASE_LEAGUE_NAME: ${{ secrets.KICKBASE_LEAGUE_NAME }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: python kickbase_dump.py
