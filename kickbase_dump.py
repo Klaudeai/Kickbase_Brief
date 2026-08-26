@@ -12,6 +12,18 @@ nesting and long historical tails get dropped so the files stay small
 enough to actually be read back. Every number that could inform a decision
 is kept.
 
+Reliability notes (why this version exists):
+  * Every HTTP call now retries on 429/5xx and connection resets with
+    exponential backoff. A single flaky response used to silently produce
+    a hole in the data or kill the run outright.
+  * A light run REQUIRES the previous full dump to carry history forward.
+    Previously, if that read failed, the run happily overwrote market.json
+    and squad.json with history-free records - the data got poorer with
+    every failed read. It now aborts instead, leaving the good files alone.
+  * Previous data is read from the repo first, from the gist second.
+  * The process exits non-zero when nothing was published, so a red run in
+    the Actions log actually means something.
+
 Required secrets:
   KICKBASE_EMAIL, KICKBASE_PASSWORD, KICKBASE_LEAGUE_NAME
 Published to two places on purpose:
@@ -31,11 +43,17 @@ import time
 from datetime import datetime, timedelta, timezone
 
 import requests
+from requests.adapters import HTTPAdapter
+
+try:
+    from urllib3.util.retry import Retry
+except ImportError:  # very old urllib3
+    from requests.packages.urllib3.util.retry import Retry
 
 BASE = "https://api.kickbase.com/v4"
 TIMEOUT = 25
 
-# Image/asset fields — pure bytes, zero decision value.
+# Image/asset fields - pure bytes, zero decision value.
 NOISE_KEYS = {
     "pim", "uim", "tim", "lim", "cpim", "f", "im", "fb",
     "profile", "profileBig", "teamCover", "cover",
@@ -49,7 +67,39 @@ ACTIVITY_MAX_PAGES = 6    # hard stop so a chatty league cannot run away
 LISTING_HOURS = 24        # assumed listing duration when the API gives none
 UNIVERSE_MAX = 120        # extra players fetched beyond market + own squad
 
-session = requests.Session()
+
+def _build_retry():
+    """Retry policy that survives Kickbase rate limits and GitHub hiccups.
+
+    urllib3 renamed method_whitelist to allowed_methods in 1.26, and the
+    runner image is not something we control, so both spellings are tried."""
+    methods = frozenset(["GET", "POST", "PUT", "PATCH"])
+    common = dict(
+        total=4,
+        connect=3,
+        read=3,
+        status=4,
+        backoff_factor=1.5,                     # 0s, 1.5s, 3s, 6s
+        status_forcelist=(429, 500, 502, 503, 504),
+        raise_on_status=False,
+        respect_retry_after_header=True,
+    )
+    try:
+        return Retry(allowed_methods=methods, **common)
+    except TypeError:
+        return Retry(method_whitelist=methods, **common)
+
+
+def _new_session():
+    s = requests.Session()
+    adapter = HTTPAdapter(max_retries=_build_retry(), pool_maxsize=20)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    return s
+
+
+session = _new_session()
+github = _new_session()
 _probe_log = []
 
 
@@ -72,7 +122,7 @@ def prune_deep(obj, _depth=0):
 
     scalars() is wrong for things like the activity feed, where the payload
     that matters (which player, what price, who bought) sits in a nested
-    object — flattening leaves nothing but timestamps."""
+    object - flattening leaves nothing but timestamps."""
     if _depth > 6:
         return None
     if isinstance(obj, dict):
@@ -177,21 +227,42 @@ def compact_form(payload, n):
 # api
 # --------------------------------------------------------------------------
 
-def login(email, password):
-    r = session.post(
-        f"{BASE}/user/login",
-        json={"em": email, "pass": password, "loy": False, "rep": {}},
-        headers={"Content-Type": "application/json"},
-        timeout=TIMEOUT,
-    )
-    if r.status_code != 200:
-        sys.exit(f"Login fehlgeschlagen ({r.status_code}): {r.text[:400]}")
-    data = r.json()
-    token = data.get("tkn") or data.get("token")
-    if not token:
-        sys.exit(f"Kein Token, Keys: {list(data.keys())}")
-    session.headers.update({"Authorization": f"Bearer {token}"})
-    return scalars(data.get("user") or {})
+def login(email, password, attempts=3):
+    """Log in, retrying a few times before giving up.
+
+    The adapter already retries 429/5xx; this loop covers the rest (a reset
+    connection mid-handshake, an occasional 401 while Kickbase rotates
+    tokens). Only after every attempt has failed does the run die."""
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            r = session.post(
+                f"{BASE}/user/login",
+                json={"em": email, "pass": password, "loy": False, "rep": {}},
+                headers={"Content-Type": "application/json"},
+                timeout=TIMEOUT,
+            )
+        except Exception as e:
+            last = f"Verbindungsfehler: {e}"
+            print(f"  Login-Versuch {attempt}/{attempts} fehlgeschlagen: {last}")
+            time.sleep(5 * attempt)
+            continue
+
+        if r.status_code == 200:
+            data = r.json()
+            token = data.get("tkn") or data.get("token")
+            if token:
+                session.headers.update({"Authorization": f"Bearer {token}"})
+                return scalars(data.get("user") or {})
+            last = f"Kein Token, Keys: {list(data.keys())}"
+        else:
+            last = f"status {r.status_code}: {r.text[:200]}"
+
+        print(f"  Login-Versuch {attempt}/{attempts} fehlgeschlagen: {last}")
+        if attempt < attempts:
+            time.sleep(5 * attempt)
+
+    sys.exit(f"Login endgueltig fehlgeschlagen. Letzter Fehler: {last}")
 
 
 def try_get(path, note=""):
@@ -199,7 +270,8 @@ def try_get(path, note=""):
     try:
         r = session.get(f"{BASE}{path}", timeout=TIMEOUT)
     except Exception as e:
-        _probe_log.append({"path": path, "status": "EXC", "note": note})
+        _probe_log.append({"path": path, "status": "EXC", "ok": False,
+                           "note": f"{note}: {type(e).__name__}"})
         return None
     ok = r.status_code == 200
     entry = {"path": path, "status": r.status_code, "ok": ok, "note": note}
@@ -221,7 +293,7 @@ def find_league(name_query):
         if name_query.lower() in (entry.get("n") or "").lower():
             return entry
     avail = ", ".join(e.get("n", "?") for e in data.get("it", []))
-    sys.exit(f"Keine Liga passend zu '{name_query}'. Verfügbar: {avail}")
+    sys.exit(f"Keine Liga passend zu '{name_query}'. Verfuegbar: {avail}")
 
 
 # --------------------------------------------------------------------------
@@ -239,7 +311,7 @@ POSITION_TEXT = {1: "TW", 2: "ABW", 3: "MF", 4: "ST"}
 def derive_metrics(rec):
     """Pre-compute the arithmetic the briefing would otherwise redo by hand.
 
-    These are facts, not judgements — the interpretation still happens in
+    These are facts, not judgements - the interpretation still happens in
     the briefing. Computing them here removes a whole class of silent
     arithmetic and field-mix-up errors."""
     # Unambiguous display name so first/last names can't be recombined wrongly.
@@ -313,7 +385,7 @@ def player_base(p, include_market_fields=False):
     """Flatten a market/squad entry, keeping the owner and any bids.
 
     scalars() drops every nested value, which is right for image blobs and
-    wrong for the offers array — the one place where existing bids live.
+    wrong for the offers array - the one place where existing bids live.
     Anything nested that is not pure noise is preserved here explicitly."""
     out = scalars(p)
     owner = p.get("u")
@@ -454,7 +526,7 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
         league["ranking"] = rows
 
         # Before the first matchday every season score is zero. Every points
-        # figure in this dump then describes LAST season, not current form —
+        # figure in this dump then describes LAST season, not current form -
         # a distinction that silently turns "efficiency" into nostalgia.
         season_points = [
             r.get("sp") for r in rows if isinstance(r.get("sp"), (int, float))
@@ -473,7 +545,7 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
             )
 
     # Feed shape is known from the endpoint probe: {"af": [ {..,"data":{..}} ]}.
-    # Access it explicitly — the "longest list" heuristic silently returned
+    # Access it explicitly - the "longest list" heuristic silently returned
     # the wrong list here and stripped every entry down to its timestamp.
     # Type 15 carries the actual transfers: {"byr": buyer, "pn": player,
     # "trp": price paid}. Pull a deep page so the buying patterns of every
@@ -560,7 +632,7 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
         league["activity_market_moves"] = mv_moves[:30]
         league["activity_other"] = other[:15]
 
-        # Deterministic buying profile per manager — who spends, how much,
+        # Deterministic buying profile per manager - who spends, how much,
         # how often. Facts only; the reading of them belongs in the briefing.
         profiles = {}
         for t in transfers:
@@ -611,7 +683,7 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
         # Only the matchdays around now matter for a daily briefing.
         league["matchdays"] = [scalars(d) for d in days[:3]]
 
-    # Top scorers of the competition — shape is {"it":[{pi,n,tid,p,pos,...}]}.
+    # Top scorers of the competition - shape is {"it":[{pi,n,tid,p,pos,...}]}.
     pool = try_get(f"/competitions/{cpi}/players", "top players")
     if pool:
         entries = pool.get("it")
@@ -702,7 +774,7 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
             if p.get("owner_name"):
                 owner_names_seen.add(p["owner_name"])
 
-    # Whatever name those listings carry is my manager name — useful for
+    # Whatever name those listings carry is my manager name - useful for
     # telling my own transfers apart from the rivals' in the feed.
     my_name = next(iter(owner_names_seen), None)
     my_uid = next(
@@ -777,9 +849,11 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
                 rec["profit_vs_purchase_actual"] = mv - last["trp"]
         elif entries:
             rec["acquired"] = "zugelost_oder_uebernommen"
-        else:
+        elif not light:
             rec["acquired"] = "unbekannt"
-        rec["owner_history_count"] = len(entries)
+
+        if not light:
+            rec["owner_history_count"] = len(entries)
 
         squad_players.append(rec)
     squad = {
@@ -806,14 +880,12 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
 
     # ---- full player pool ----
     # There is no "all players" endpoint, but every club's squad is readable
-    # via teamprofile — 18 calls cover the entire Bundesliga. This replaces
+    # via teamprofile - 18 calls cover the entire Bundesliga. This replaces
     # the earlier guesswork of stitching a pool together from sightings.
     pool = []
     owner_by_pid = {}
     if light:
         league["player_pool_note"] = "Schnelllauf - Spielerpool unveraendert vom letzten Volllauf."
-    else:
-        pass
 
     for p in market_players:
         if p.get("owner_name"):
@@ -857,11 +929,11 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
 
     if not light:
         league["player_pool_note"] = (
-        f"{len(pool)} Spieler aus allen {len(team_names)} Vereinskadern "
-        f"(teamprofile). mv_history liegt fuer Markt- und Kaderspieler in den "
-        f"jeweiligen Dateien und zusaetzlich fuer die {len(histories)} "
-        f"wertvollsten uebrigen Spieler hier."
-    )
+            f"{len(pool)} Spieler aus allen {len(team_names)} Vereinskadern "
+            f"(teamprofile). mv_history liegt fuer Markt- und Kaderspieler in den "
+            f"jeweiligen Dateien und zusaetzlich fuer die {len(histories)} "
+            f"wertvollsten uebrigen Spieler hier."
+        )
 
     league["rivals_budget_note"] = (
         "Falls die API das Budget der Mitspieler liefert, steht es in "
@@ -875,45 +947,95 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
 
 
 # --------------------------------------------------------------------------
-# output
+# reading previous data back
 # --------------------------------------------------------------------------
-
-def push_gist(gist_id, token, files_dict):
-    """Write all data files into the secret gist in one PATCH."""
-    r = requests.patch(
-        f"https://api.github.com/gists/{gist_id}",
-        json={"files": {n: {"content": c} for n, c in files_dict.items()}},
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-        },
-        timeout=60,
-    )
-    if r.status_code == 200:
-        return True, None
-    return False, f"status={r.status_code} {r.text[:200]}"
-
 
 def get_repo_file(repo, token, path):
     """Read a JSON file back out of the data repo (for persisted state)."""
     if not (repo and token):
         return {}
     try:
-        r = requests.get(
+        r = github.get(
             f"https://api.github.com/repos/{repo}/contents/{path}",
             headers={"Authorization": f"Bearer {token}",
                      "Accept": "application/vnd.github.raw"},
             timeout=TIMEOUT,
         )
-        if r.status_code == 200:
-            return r.json() if r.text.strip().startswith("{") else {}
-    except Exception:
-        pass
+        if r.status_code == 200 and r.text.strip().startswith("{"):
+            return r.json()
+        if r.status_code != 404:
+            print(f"  Repo-Lesen {path}: status {r.status_code}")
+    except Exception as e:
+        print(f"  Repo-Lesen {path} fehlgeschlagen: {e}")
     return {}
 
 
+def get_gist_file(gist_id, token, filename):
+    """Second source for previous data.
+
+    The light run depends on the last full dump. If the repo read fails,
+    falling back to the gist is the difference between a normal run and one
+    that silently throws away every history field."""
+    if not (gist_id and token):
+        return {}
+    try:
+        r = github.get(
+            f"https://api.github.com/gists/{gist_id}",
+            headers={"Authorization": f"Bearer {token}",
+                     "Accept": "application/vnd.github+json"},
+            timeout=TIMEOUT,
+        )
+        if r.status_code != 200:
+            print(f"  Gist-Lesen {filename}: status {r.status_code}")
+            return {}
+        entry = (r.json().get("files") or {}).get(filename) or {}
+        content = entry.get("content")
+        if entry.get("truncated") and entry.get("raw_url"):
+            raw = github.get(entry["raw_url"], timeout=60)
+            content = raw.text if raw.status_code == 200 else None
+        if content and content.strip().startswith("{"):
+            return json.loads(content)
+    except Exception as e:
+        print(f"  Gist-Lesen {filename} fehlgeschlagen: {e}")
+    return {}
+
+
+def load_prev(name, repo, repo_token, gist_id, gist_token):
+    """Repo first, gist second."""
+    data = get_repo_file(repo, repo_token, f"data/{name}")
+    if data:
+        return data, "repo"
+    data = get_gist_file(gist_id, gist_token, name)
+    if data:
+        return data, "gist"
+    return {}, "keine"
+
+
+# --------------------------------------------------------------------------
+# output
+# --------------------------------------------------------------------------
+
+def push_gist(gist_id, token, files_dict):
+    """Write all data files into the secret gist in one PATCH."""
+    try:
+        r = github.patch(
+            f"https://api.github.com/gists/{gist_id}",
+            json={"files": {n: {"content": c} for n, c in files_dict.items()}},
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+            },
+            timeout=90,
+        )
+    except Exception as e:
+        return False, f"Verbindungsfehler: {e}"
+    if r.status_code == 200:
+        return True, None
+    return False, f"status={r.status_code} {r.text[:200]}"
+
+
 def blob_sha(content_str):
-    """Git's own hash for a blob — lets us prove a write actually landed."""
+    """Git's own hash for a blob - lets us prove a write actually landed."""
     data = content_str.encode("utf-8")
     return hashlib.sha1(b"blob %d\0" % len(data) + data).hexdigest()
 
@@ -936,7 +1058,12 @@ def put_file(repo, token, path, content_str, attempts=3):
 
     for attempt in range(1, attempts + 1):
         sha = None
-        r = requests.get(api, headers=headers, timeout=TIMEOUT)
+        try:
+            r = github.get(api, headers=headers, timeout=TIMEOUT)
+        except Exception as e:
+            last_err = f"GET Verbindungsfehler: {e}"
+            time.sleep(1.5 * attempt)
+            continue
         if r.status_code == 200:
             current = r.json()
             if current.get("sha") == want:
@@ -952,7 +1079,13 @@ def put_file(repo, token, path, content_str, attempts=3):
         if sha:
             body["sha"] = sha
 
-        r = requests.put(api, headers=headers, json=body, timeout=90)
+        try:
+            r = github.put(api, headers=headers, json=body, timeout=90)
+        except Exception as e:
+            last_err = f"PUT Verbindungsfehler: {e}"
+            time.sleep(1.5 * attempt)
+            continue
+
         if r.status_code in (200, 201):
             got = (r.json().get("content") or {}).get("sha")
             if got == want:
@@ -971,27 +1104,50 @@ def put_file(repo, token, path, content_str, attempts=3):
 
 
 def main():
+    started_at = time.time()
     email = os.environ["KICKBASE_EMAIL"]
     password = os.environ["KICKBASE_PASSWORD"]
-    league_name = os.environ.get("KICKBASE_LEAGUE_NAME", "suanaclub")
+    league_name = os.environ.get("KICKBASE_LEAGUE_NAME", "saunaclub")
     data_repo = os.environ.get("DATA_REPO")
     data_token = os.environ.get("DATA_TOKEN")
+    gist_id = os.environ.get("GIST_ID")
+    gist_token = os.environ.get("GIST_TOKEN")
 
-    me_user = login(email, password)
-    league_entry = find_league(league_name)
     mode = (os.environ.get("DUMP_MODE") or "full").strip().lower()
     if mode not in ("full", "light"):
         mode = "full"
-    prior_state = get_repo_file(data_repo, data_token, "data/_state.json")
+
+    if not (data_repo and data_token) and not (gist_id and gist_token):
+        sys.exit("Kein Ziel konfiguriert: weder DATA_REPO/DATA_TOKEN noch "
+                 "GIST_ID/GIST_TOKEN gesetzt. Abbruch, bevor umsonst "
+                 "hunderte API-Calls laufen.")
+
+    prior_state, state_src = load_prev("_state.json", data_repo, data_token,
+                                       gist_id, gist_token)
     prev = {}
     if mode == "light":
-        prev = {
-            "market": get_repo_file(data_repo, data_token, "data/market.json"),
-            "squad": get_repo_file(data_repo, data_token, "data/squad.json"),
-        }
-        print(f"Schnelllauf: {len(index_by_id(prev['market']))} Marktspieler und "
-              f"{len(index_by_id(prev['squad']))} Kaderspieler aus dem letzten "
-              f"Volllauf uebernommen")
+        prev_market, m_src = load_prev("market.json", data_repo, data_token,
+                                       gist_id, gist_token)
+        prev_squad, s_src = load_prev("squad.json", data_repo, data_token,
+                                      gist_id, gist_token)
+        prev = {"market": prev_market, "squad": prev_squad}
+        n_market = len(index_by_id(prev_market))
+        n_squad = len(index_by_id(prev_squad))
+        print(f"Schnelllauf: {n_market} Marktspieler ({m_src}) und {n_squad} "
+              f"Kaderspieler ({s_src}) aus dem letzten Volllauf uebernommen, "
+              f"Listing-Zustand aus {state_src}")
+        # Without the previous dump a light run would publish records with no
+        # history, no form and no purchase prices, overwriting good data with
+        # worse data. Better to skip this cycle entirely.
+        if n_market == 0 and n_squad == 0:
+            sys.exit("Abbruch: Vorgaengerdaten weder aus Repo noch aus Gist "
+                     "lesbar. Ein Schnelllauf ohne sie wuerde market.json und "
+                     "squad.json ohne Historie ueberschreiben. Bestehende "
+                     "Dateien bleiben unangetastet.")
+
+    me_user = login(email, password)
+    league_entry = find_league(league_name)
+
     league, market, squad, rivals, players_file, new_state = collect(
         league_entry, me_user, prior_state, mode=mode, prev=prev
     )
@@ -1000,7 +1156,9 @@ def main():
     failed = [e for e in _probe_log if not e.get("ok")]
     probe = {
         "fetched_at": league["fetched_at"],
+        "dump_mode": mode,
         "endpoints_ok": len(_probe_log) - len(failed),
+        "endpoints_total": len(_probe_log),
         "failed": [{"path": e["path"], "status": e["status"]} for e in failed][:40],
     }
 
@@ -1019,9 +1177,18 @@ def main():
 
     print(f"=== MODUS: {mode.upper()} ===")
     print("=== ENDPOINTS ===")
-    print(f"  {probe['endpoints_ok']} OK, {len(failed)} fehlgeschlagen")
+    print(f"  {probe['endpoints_ok']}/{probe['endpoints_total']} OK, "
+          f"{len(failed)} fehlgeschlagen")
     for e in failed[:15]:
         print(f"  {e['status']} {e['path']}")
+
+    # A run that answers 200 to everything but returns nothing useful used to
+    # look identical to a good run in the log. It no longer does.
+    if not market["players"] and not squad["players"]:
+        print("  ACHTUNG: weder Markt- noch Kaderspieler erhalten - "
+              "Daten werden trotzdem NICHT geschrieben.")
+        sys.exit("Abbruch: leere Antwort von Kickbase, bestehende Dateien "
+                 "bleiben erhalten.")
 
     # Self-check: these two silently emptied themselves before and nobody
     # noticed until the briefing came out hollow. Print proof, every run.
@@ -1078,7 +1245,8 @@ def main():
     bd = league.get("budget_detail") or {}
     if bd:
         print(f"  Budget frei {bd.get('b')}, in Geboten gebunden {bd.get('pbaa')}")
-    print(f"  Spielerpool: {len(players_file['players'])} Spieler aus allen Vereinen")
+    if mode == "full":
+        print(f"  Spielerpool: {len(players_file['players'])} Spieler aus allen Vereinen")
     bids = league.get("my_open_bids") or []
     print(f"  Offene Gebote: {len(bids)}, gesamt {league.get('my_open_bids_total')}")
     for b in bids[:5]:
@@ -1086,6 +1254,12 @@ def main():
               f"{b['competing_offers']} Gebote gesamt)")
     exact = [p for p in squad["players"] if p.get("purchase_price")]
     print(f"  Echter Kaufpreis: {len(exact)}/{len(squad['players'])} Kaderspieler")
+    withhist = [p for p in market["players"] if p.get("mv_history")]
+    print(f"  Marktwert-Historie vorhanden: {len(withhist)}/{len(market['players'])} "
+          f"Marktspieler")
+    if mode == "light" and market["players"] and not withhist:
+        print("  ACHTUNG: Schnelllauf ohne uebernommene Historie - "
+              "Volllauf pruefen!")
     r = league.get("rules") or {}
     print(f"  Ligaregeln: max {r.get('max_squad_size')} Spieler, "
           f"max {r.get('max_players_per_club')} pro Verein, "
@@ -1123,12 +1297,12 @@ def main():
     # when the briefing can reach it, the public repo guarantees the
     # briefing can always read *something* if that route is blocked.
     print("\n=== UPLOAD ===")
+    gist_ok = False
+    repo_ok = False
 
-    gist_id = os.environ.get("GIST_ID")
-    gist_token = os.environ.get("GIST_TOKEN")
     if gist_id and gist_token:
-        ok, err = push_gist(gist_id, gist_token, rendered)
-        print("  Gist (privat):      OK" if ok else f"  Gist (privat):      FAIL {err}")
+        gist_ok, err = push_gist(gist_id, gist_token, rendered)
+        print("  Gist (privat):      OK" if gist_ok else f"  Gist (privat):      FAIL {err}")
     else:
         print("  Gist (privat):      uebersprungen (GIST_ID/GIST_TOKEN fehlen)")
 
@@ -1140,12 +1314,21 @@ def main():
             print(f"    {'OK  ' if ok else 'FAIL'} data/{name} "
                   f"({len(content)} Zeichen)" + (f" - {err}" if err else ""))
         good = sum(1 for _, ok, _ in results if ok)
+        repo_ok = good == len(results)
         print(f"  Repo (oeffentlich): {good}/{len(results)} Dateien verifiziert")
-        if good < len(results):
+        if not repo_ok:
             print("  ACHTUNG: nicht alle Dateien im Repo aktualisiert - "
                   "das Briefing liest sonst veraltete Daten!")
     else:
         print("  Repo (oeffentlich): uebersprungen (DATA_REPO/DATA_TOKEN fehlen)")
+
+    print(f"\nLaufzeit: {round(time.time() - started_at)}s")
+
+    # A run that fetched fine but published nowhere is a failure, and the
+    # Actions log should be red so it gets noticed instead of quietly
+    # feeding the briefing stale files.
+    if not (gist_ok or repo_ok):
+        sys.exit("Abbruch: kein Ziel erfolgreich beschrieben.")
 
 
 if __name__ == "__main__":
