@@ -1,0 +1,41 @@
+name: Kickbase Schnellabruf (alle 30 Min)
+
+on:
+  schedule:
+    # Minute 3 und 33 statt */30. Zur vollen und halben Stunde draengen sich
+    # auf GitHub die meisten Cron-Jobs; genau dort werden Laeufe verzoegert
+    # oder ganz verworfen. Ungerade Minuten treffen ein ruhigeres Fenster.
+    - cron: "3,33 * * * *"
+  workflow_dispatch: {}
+
+# Alle Kickbase-Jobs schreiben dieselben Dateien, deshalb dieselbe Gruppe.
+# cancel-in-progress MUSS false sein: die Einstellung des NEU startenden
+# Laufs entscheidet, und mit true hat bisher jeder Schnellabruf einen
+# laufenden Volllauf abgebrochen. Genau daher die Luecken im Log.
+concurrency:
+  group: kickbase-dump
+  cancel-in-progress: false
+
+jobs:
+  light:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10   # 5 war zu knapp, sobald Kickbase zaeh antwortet
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Schnellabruf
+        env:
+          DUMP_MODE: light
+          KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
+          KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
+          KICKBASE_LEAGUE_NAME: ${{ secrets.KICKBASE_LEAGUE_NAME }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: python kickbase_dump.py
