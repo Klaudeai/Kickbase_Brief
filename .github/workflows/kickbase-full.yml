@@ -1,0 +1,103 @@
+name: Kickbase Volllauf (3x taeglich)
+
+on:
+  schedule:
+    # GitHub-Cron kennt nur UTC, Deutschland wechselt zweimal im Jahr die
+    # Zeitzone. Deshalb steht jede Uhrzeit doppelt drin (Sommer- und
+    # Wintervariante) und der Gate-Job weiter unten laesst nur die
+    # durchlaufende Variante wirklich arbeiten.
+    - cron: "5 5 * * *"     # 07:05 MESZ
+    - cron: "5 6 * * *"     # 07:05 MEZ
+    - cron: "5 11 * * *"    # 13:05 MESZ
+    - cron: "5 12 * * *"    # 13:05 MEZ
+    - cron: "35 20 * * *"   # 22:35 MESZ, gut 30 Min nach dem Marktwertupdate
+    - cron: "35 21 * * *"   # 22:35 MEZ
+  workflow_dispatch: {}
+
+concurrency:
+  group: kickbase-dump
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+      - name: Zeitfenster pruefen
+        id: check
+        env:
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: |
+          set -u
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "Manuell gestartet, laeuft."
+            echo "run=yes" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          H=$(TZ=Europe/Berlin date +%-H)
+          echo "Ortszeit Berlin: ${H} Uhr"
+          case "$H" in
+            7|13|22)
+              echo "Planmaessiges Fenster."
+              echo "run=yes" >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
+
+          # Ausserhalb des Fensters normalerweise nichts tun. Ausnahme: wenn
+          # der letzte Volllauf zu lange her ist, weil GitHub die geplanten
+          # Laeufe verschluckt hat, wird hier nachgeholt. players.json wird
+          # ausschliesslich vom Volllauf geschrieben, ist also der ehrliche
+          # Zeitstempel dafuer.
+          if [ -z "${DATA_REPO:-}" ] || [ -z "${DATA_TOKEN:-}" ]; then
+            echo "Kein DATA_REPO/DATA_TOKEN, kein Notlauf-Check moeglich."
+            echo "run=no" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          HEAD=$(curl -fsSL \
+            -H "Authorization: Bearer ${DATA_TOKEN}" \
+            -H "Accept: application/vnd.github.raw" \
+            "https://api.github.com/repos/${DATA_REPO}/contents/data/players.json" \
+            2>/dev/null | head -c 300 || true)
+          TS=$(printf '%s' "$HEAD" | grep -o '"fetched_at":"[^"]*"' | head -1 | cut -d'"' -f4)
+
+          if [ -z "$TS" ]; then
+            echo "Kein Zeitstempel lesbar, sicherheitshalber laufen."
+            echo "run=yes" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          AGE=$(( $(date +%s) - $(date -d "$TS" +%s) ))
+          echo "Letzter Volllauf: ${TS} (vor $((AGE/3600))h)"
+          if [ "$AGE" -gt 36000 ]; then
+            echo "Aelter als 10h, Notlauf."
+            echo "run=yes" >> "$GITHUB_OUTPUT"
+          else
+            echo "Falsche Zeitzonen-Variante, uebersprungen."
+            echo "run=no" >> "$GITHUB_OUTPUT"
+          fi
+
+  full:
+    needs: gate
+    if: needs.gate.outputs.run == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Volllauf
+        env:
+          DUMP_MODE: full
+          KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
+          KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
+          KICKBASE_LEAGUE_NAME: ${{ secrets.KICKBASE_LEAGUE_NAME }}
+          GIST_ID: ${{ secrets.GIST_ID }}
+          GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+        run: python kickbase_dump.py
