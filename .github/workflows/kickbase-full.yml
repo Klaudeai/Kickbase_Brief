@@ -14,8 +14,10 @@ on:
     - cron: "35 21 * * *"   # 22:35 MEZ
   workflow_dispatch: {}
 
+# Eigene Gruppe: kein anderer Workflow kann den Volllauf abbrechen, und ein
+# haengender Volllauf legt umgekehrt nicht den Schnellabruf lahm.
 concurrency:
-  group: kickbase-dump
+  group: kickbase-full
   cancel-in-progress: false
 
 jobs:
@@ -101,3 +103,4 @@ jobs:
           DATA_REPO: ${{ secrets.DATA_REPO }}
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: python kickbase_dump.py
+
