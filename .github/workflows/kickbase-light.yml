@@ -8,13 +8,17 @@ on:
     - cron: "3,33 * * * *"
   workflow_dispatch: {}
 
-# Alle Kickbase-Jobs schreiben dieselben Dateien, deshalb dieselbe Gruppe.
-# cancel-in-progress MUSS false sein: die Einstellung des NEU startenden
-# Laufs entscheidet, und mit true hat bisher jeder Schnellabruf einen
-# laufenden Volllauf abgebrochen. Genau daher die Luecken im Log.
+# Eigene Gruppe, NICHT die gemeinsame. Eine geteilte Gruppe hat beim
+# GitHub-Ausfall am 26.08. dazu gefuehrt, dass ein einziger in
+# "waiting for runner" haengender Job alle drei Workflows ueber Nacht
+# blockiert hat. Getrennt kann jeder Workflow nur sich selbst ausbremsen.
+# Hier ist cancel-in-progress bewusst true: ein haengender Schnellabruf
+# wird vom naechsten weggeraeumt, und ein verlorener Schnellabruf kostet
+# 30 Minuten, mehr nicht. Den Volllauf kann er nicht mehr abbrechen,
+# weil der in einer anderen Gruppe laeuft.
 concurrency:
-  group: kickbase-dump
-  cancel-in-progress: false
+  group: kickbase-light
+  cancel-in-progress: true
 
 jobs:
   light:
