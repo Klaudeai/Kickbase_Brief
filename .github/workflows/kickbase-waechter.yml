@@ -8,9 +8,11 @@ on:
     - cron: "18,48 * * * *"
   workflow_dispatch: {}
 
+# Eigene Gruppe. Der Waechter ist der Notnagel und darf nie darauf warten,
+# dass eine fremde Gruppe frei wird.
 concurrency:
-  group: kickbase-dump
-  cancel-in-progress: false
+  group: kickbase-waechter
+  cancel-in-progress: true
 
 jobs:
   check:
@@ -73,3 +75,4 @@ jobs:
           DATA_REPO: ${{ secrets.DATA_REPO }}
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: python kickbase_dump.py
+
