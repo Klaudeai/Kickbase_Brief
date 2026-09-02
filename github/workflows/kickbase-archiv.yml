@@ -1,0 +1,46 @@
+name: Kickbase Wochenarchiv (montags)
+
+on:
+  schedule:
+    # Ziel ist Montag 23:15 Ortszeit, rund 40 Minuten nach dem naechtlichen
+    # Volllauf. GitHub kennt nur UTC, deshalb beide Zeitzonenvarianten. Das
+    # Skript prueft selbst mit Europe/Berlin, ob es Montag 23 Uhr ist, und
+    # beendet sich sonst ohne etwas zu tun.
+    - cron: "15 21 * * 1"   # 23:15 MESZ
+    - cron: "15 22 * * 1"   # 23:15 MEZ
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Zeitfenster ignorieren (fuer manuelle Laeufe)"
+        type: boolean
+        default: true
+      dry_run:
+        description: "Nur anzeigen, nichts schreiben"
+        type: boolean
+        default: false
+
+# Eigene Gruppe: das Archiv soll weder den Dump blockieren noch von ihm
+# blockiert werden.
+concurrency:
+  group: kickbase-archiv
+  cancel-in-progress: false
+
+jobs:
+  archiv:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Wochenarchiv schreiben
+        env:
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+          ARCHIVE_FORCE: ${{ inputs.force && '1' || '' }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+        run: python kickbase_history.py
