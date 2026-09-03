@@ -64,7 +64,6 @@ PERF_MATCHDAYS = 5        # recent form
 FORM_KEYS_MAX = 6         # numeric fields kept per matchday
 ACTIVITY_WINDOW_DAYS = 30 # how far back the transfer history should reach
 ACTIVITY_MAX_PAGES = 6    # hard stop so a chatty league cannot run away
-LISTING_HOURS = 24        # assumed listing duration when the API gives none
 UNIVERSE_MAX = 120        # extra players fetched beyond market + own squad
 
 
@@ -519,10 +518,18 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
 
     ranking = try_get(f"/leagues/{lid}/ranking", "table")
     if ranking:
-        rows = [
-            {**scalars(u), "matchday_points": u.get("lp")}
-            for u in (ranking.get("us") or [])
-        ]
+        rows = []
+        for u in (ranking.get("us") or []):
+            row = scalars(u)
+            # lp ist die Liste der elf aufgestellten Spieler-IDs, KEINE
+            # Punktzahl. Als eigenes Feld fuehren, und matchday_points nur
+            # setzen, wenn der Wert tatsaechlich numerisch ist (er ist es in
+            # der Praxis nie, aber die API-Form ist nicht dokumentiert).
+            lp = u.get("lp")
+            row["lineup_player_ids"] = lp
+            if isinstance(lp, (int, float)) and not isinstance(lp, bool):
+                row["matchday_points"] = lp
+            rows.append(row)
         league["ranking"] = rows
 
         # Before the first matchday every season score is zero. Every points
@@ -731,13 +738,20 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
         except Exception:
             fs = None
 
+        # Nur Kickbase-eigene Listings haben ueberhaupt eine Restlaufzeit (das
+        # Feld exs). Angebote von Mitspielern laufen nicht ab, dafuer gibt es
+        # keinen Countdown in der API - eine Schaetzung ueber die Zeit seit
+        # erster Sichtung war hier schlicht falsch, nicht nur ungenau.
         remaining = rec.get("exs") if isinstance(rec.get("exs"), (int, float)) else None
-        if remaining and 0 < remaining < 7 * 86400:
+        if rec.get("owner_id"):
+            rec["expires_at"] = None
+            rec["expires_at_source"] = "Angebot eines Mitspielers, laeuft nicht ab"
+        elif remaining and 0 < remaining < 7 * 86400:
             rec["expires_at"] = (now + timedelta(seconds=remaining)).isoformat()
             rec["expires_at_source"] = "api_restlaufzeit"
-        elif fs:
-            rec["expires_at"] = (fs + timedelta(hours=LISTING_HOURS)).isoformat()
-            rec["expires_at_source"] = f"geschaetzt: erste Sichtung + {LISTING_HOURS}h"
+        else:
+            rec["expires_at"] = None
+            rec["expires_at_source"] = "kein Restlaufzeit-Feld von der API erhalten"
         rec.pop("sec", None)   # static, misleading, replaced by expires_at
 
         market_players.append(rec)
@@ -781,11 +795,33 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
         (p.get("my_bid_user_id") for p in market_players if p.get("my_bid_user_id")),
         None,
     )
+
+    # league.tv (Teamwert im league-Objekt) hinkt der echten Tabelle spuerbar
+    # hinterher, teils um zweistellige Millionenbetraege. Die ranking-Zeile
+    # ist tagesaktuell, darum place/season_points/team_value von dort holen.
+    # Budget steht in der ranking-Zeile NICHT (dort existiert kein
+    # entsprechendes Feld); me.b ist die einzige verlaessliche Quelle dafuer
+    # und wird schon in kickbase_history.py so verwendet.
+    my_place = (league.get("league") or {}).get("pl")
+    me_row = next(
+        (r for r in (league.get("ranking") or []) if r.get("spl") == my_place),
+        None,
+    )
     league["my_identity"] = {
         "manager_name": my_name,
         "user_id": my_uid,
         "squad_size": len(my_player_ids),
-        "derived_from": "Kader-IDs gegen Marktlistings; user_id aus uoid der eigenen Gebote",
+        "place": me_row.get("spl") if me_row else my_place,
+        "season_points": me_row.get("sp") if me_row else None,
+        "team_value": me_row.get("tv") if me_row else None,
+        "budget": (league.get("me") or {}).get("b"),
+        "derived_from": (
+            "Kader-IDs gegen Marktlistings; user_id aus uoid der eigenen "
+            "Gebote; place/season_points/team_value aus der ranking-Zeile "
+            "mit spl == league.pl (league.tv ist oft veraltet); "
+            "budget aus me.b (nicht aus ranking, dort gibt es kein "
+            "Budget-Feld)."
+        ),
     }
 
     # Open bids: every listing the API returned a personal offer price for.
@@ -951,7 +987,11 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
 # --------------------------------------------------------------------------
 
 def get_repo_file(repo, token, path):
-    """Read a JSON file back out of the data repo (for persisted state)."""
+    """Read a JSON file back out of the data repo (for persisted state).
+
+    The contents API rejects files over 1 MB with a 403 - players.json gets
+    there once the pool is large enough. raw.githubusercontent.com has no
+    such limit, so any non-2xx/404 response falls back to it."""
     if not (repo and token):
         return {}
     try:
@@ -963,10 +1003,25 @@ def get_repo_file(repo, token, path):
         )
         if r.status_code == 200 and r.text.strip().startswith("{"):
             return r.json()
-        if r.status_code != 404:
-            print(f"  Repo-Lesen {path}: status {r.status_code}")
+        if r.status_code == 404:
+            return {}
+        print(f"  Repo-Lesen {path}: status {r.status_code}, "
+              "versuche raw.githubusercontent.com")
     except Exception as e:
-        print(f"  Repo-Lesen {path} fehlgeschlagen: {e}")
+        print(f"  Repo-Lesen {path} fehlgeschlagen: {e}, "
+              "versuche raw.githubusercontent.com")
+
+    for branch in ("main", "master"):
+        try:
+            r = github.get(
+                f"https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+                timeout=60,
+            )
+            if r.status_code == 200 and r.text.strip().startswith("{"):
+                print(f"  {path} ueber raw/{branch} gelesen")
+                return r.json()
+        except Exception as e:
+            print(f"  raw/{branch} {path} fehlgeschlagen: {e}")
     return {}
 
 
@@ -1125,6 +1180,12 @@ def main():
     prior_state, state_src = load_prev("_state.json", data_repo, data_token,
                                        gist_id, gist_token)
     prev = {}
+    # Weder Vorgaengerdaten noch eine leere Kickbase-Antwort sollen den Lauf
+    # noch hart abbrechen (das erzeugte alle 30 Minuten eine Fehlermail).
+    # Stattdessen werden market.json/squad.json diesmal einfach ausgelassen,
+    # der Rest wird ganz normal veroeffentlicht.
+    skip_market_squad = False
+    skip_reason = None
     if mode == "light":
         prev_market, m_src = load_prev("market.json", data_repo, data_token,
                                        gist_id, gist_token)
@@ -1138,12 +1199,18 @@ def main():
               f"Listing-Zustand aus {state_src}")
         # Without the previous dump a light run would publish records with no
         # history, no form and no purchase prices, overwriting good data with
-        # worse data. Better to skip this cycle entirely.
+        # worse data. Better to skip just these two files this cycle than to
+        # abort the whole run (and page someone every 30 minutes for it).
         if n_market == 0 and n_squad == 0:
-            sys.exit("Abbruch: Vorgaengerdaten weder aus Repo noch aus Gist "
-                     "lesbar. Ein Schnelllauf ohne sie wuerde market.json und "
-                     "squad.json ohne Historie ueberschreiben. Bestehende "
-                     "Dateien bleiben unangetastet.")
+            skip_market_squad = True
+            skip_reason = (
+                "Vorgaengerdaten weder aus Repo noch aus Gist lesbar. Ein "
+                "Schnelllauf ohne sie wuerde market.json und squad.json ohne "
+                "Historie ueberschreiben, deshalb werden beide diesmal nicht "
+                "geschrieben. Bestehende Dateien im Repo bleiben unangetastet, "
+                "der Rest des Laufs wird normal veroeffentlicht."
+            )
+            print(f"  ACHTUNG: {skip_reason}")
 
     me_user = login(email, password)
     league_entry = find_league(league_name)
@@ -1174,6 +1241,11 @@ def main():
     if mode == "light":
         for skip in ("rivals.json", "players.json"):
             files.pop(skip, None)
+    if skip_market_squad:
+        for skip in ("market.json", "squad.json"):
+            files.pop(skip, None)
+        print(f"  market.json/squad.json werden diesmal NICHT veroeffentlicht: "
+              f"{skip_reason}")
 
     print(f"=== MODUS: {mode.upper()} ===")
     print("=== ENDPOINTS ===")
@@ -1183,12 +1255,16 @@ def main():
         print(f"  {e['status']} {e['path']}")
 
     # A run that answers 200 to everything but returns nothing useful used to
-    # look identical to a good run in the log. It no longer does.
+    # look identical to a good run in the log. It no longer does - and it no
+    # longer kills the whole run either, just these two files.
     if not market["players"] and not squad["players"]:
-        print("  ACHTUNG: weder Markt- noch Kaderspieler erhalten - "
-              "Daten werden trotzdem NICHT geschrieben.")
-        sys.exit("Abbruch: leere Antwort von Kickbase, bestehende Dateien "
-                 "bleiben erhalten.")
+        skip_market_squad = True
+        skip_reason = (
+            (skip_reason + " Ausserdem hat ") if skip_reason else "Kickbase hat "
+        ) + ("weder Markt- noch Kaderspieler geliefert (leere Antwort, "
+             "vermutlich Wartung). market.json/squad.json bleiben im Repo "
+             "unangetastet, der Rest wird normal veroeffentlicht.")
+        print(f"  ACHTUNG: {skip_reason}")
 
     # Self-check: these two silently emptied themselves before and nobody
     # noticed until the briefing came out hollow. Print proof, every run.
