@@ -2,6 +2,10 @@ name: Kickbase Wochenarchiv (montags)
 
 on:
   schedule:
+    # Ziel ist Montag 23:15 Ortszeit, rund 40 Minuten nach dem naechtlichen
+    # Volllauf. GitHub kennt nur UTC, deshalb beide Zeitzonenvarianten. Das
+    # Skript prueft selbst mit Europe/Berlin, ob es Montag 23 Uhr ist, und
+    # beendet sich sonst ohne etwas zu tun.
     - cron: "15 21 * * 1"   # 23:15 MESZ
     - cron: "15 22 * * 1"   # 23:15 MEZ
   workflow_dispatch:
@@ -22,7 +26,13 @@ on:
         description: "Einmalnachtrag: alle bisherigen Spieltage mit exakten Punkten fuer den kompletten Pool ergaenzen"
         type: boolean
         default: false
+      fix_ph_order:
+        description: "Einmalkorrektur: vertauschte Spieltag-1/2-Werte aus dem ph-Nachtrag reparieren"
+        type: boolean
+        default: false
 
+# Eigene Gruppe: das Archiv soll weder den Dump blockieren noch von ihm
+# blockiert werden.
 concurrency:
   group: kickbase-archiv
   cancel-in-progress: false
@@ -30,6 +40,9 @@ concurrency:
 jobs:
   archiv:
     runs-on: ubuntu-latest
+    # Der Volllauf fragt jetzt zusaetzlich rund 450 Spieler einzeln bei
+    # Kickbase ab (mit Pause zwischen den Aufrufen), das dauert laenger als
+    # der reine Kader-Lauf vorher. 10 Minuten reichten dafuer nicht mehr.
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
@@ -49,4 +62,5 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           TEST_SKIP_CHANGE_CHECK: ${{ inputs.test_pool_fetch && '1' || '' }}
           BACKFILL_ALL: ${{ inputs.backfill_all && '1' || '' }}
+          FIX_PH_ORDER: ${{ inputs.fix_ph_order && '1' || '' }}
         run: python kickbase_history.py
