@@ -64,6 +64,12 @@ Optional: ARCHIVE_FORCE=1  (Zeitfenster ignorieren, fuer manuelle Laeufe)
                              Zahlen, kein neuer Kickbase-Aufruf. Idempotent,
                              ein zweiter Lauf erkennt selbst, dass schon
                              korrigiert wurde, und tut nichts.)
+
+          Mit TEST_SKIP_CHANGE_CHECK=1 + DRY_RUN=1 (die "Testlauf"-Checkbox
+          im Workflow) gibt der allererste abgefragte Pool-Spieler zusaetzlich
+          seine komplette Rohantwort aus - fuer die Diagnose neuer Felder,
+          ohne extra Option und ohne den ganzen Pool ein zweites Mal
+          anzufassen.
 """
 
 import base64
@@ -244,19 +250,28 @@ def kb_fetch_pool_points(session, lid, player_ids):
     sind die ECHTEN Punkte pro einzelnem Spieltag, kein Naeherungswert.
 
     Ein einzelner fehlgeschlagener Spieler killt den Rest nicht - die ID
-    wird uebersprungen und faellt am Ende der Ausgabe auf."""
+    wird uebersprungen und faellt am Ende der Ausgabe auf.
+
+    Mit TEST_SKIP_CHANGE_CHECK=1 gibt der allererste Spieler zusaetzlich
+    seine komplette Rohantwort aus - fuer die Diagnose neuer Felder (z.B.
+    "sec" fuer Einsatzsekunden), ohne den Pool zweimal anzufassen."""
+    debug_first = os.environ.get("TEST_SKIP_CHANGE_CHECK") == "1"
     points, failed = {}, []
     total = len(player_ids)
     for idx, pid in enumerate(player_ids, 1):
         try:
             r = session.get(f"{KB_BASE}/leagues/{lid}/players/{pid}",
                             timeout=KB_TIMEOUT)
+            if idx == 1 and debug_first:
+                print(f"DEBUG erster Pool-Spieler (id={pid}) status={r.status_code}")
+                print(f"DEBUG raw: {r.text}")
             if r.status_code == 200:
                 d = r.json() or {}
                 season = d.get("tp")
                 if season is None:
                     season = d.get("p")
-                points[pid] = {"p": season, "ap": d.get("ap"), "ph": d.get("ph") or []}
+                points[pid] = {"p": season, "ap": d.get("ap"), "ph": d.get("ph") or [],
+                               "sec": d.get("sec")}
             else:
                 failed.append(pid)
         except Exception:
