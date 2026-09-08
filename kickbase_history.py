@@ -33,7 +33,13 @@ Erzeugt:
   data/history_players.csv  eine Zeile je Spieler und Spieltag (ab Spieltag
                              3 der gesamte Pool, Spieltag 1+2 nur Kader,
                              weil die Pool-Daten von damals nicht
-                             rueckwirkend geholt werden koennen)
+                             rueckwirkend geholt werden koennen). Enthaelt
+                             seit dem 08.09. auch season_seconds/
+                             matchday_seconds (Einsatzsekunden, fuer eine
+                             spaetere Punkte-pro-Minute-Auswertung) - Quelle
+                             ist "sec", genauso wie die Punkte per Differenz
+                             zur letzten archivierten Summe, siehe unten bei
+                             BACKFILL_ALL fuer Spieltag 1+2.
   data/history_league.csv   eine Zeile je Manager und Spieltag
 
 Secrets: DATA_REPO, DATA_TOKEN
@@ -54,7 +60,17 @@ Optional: ARCHIVE_FORCE=1  (Zeitfenster ignorieren, fuer manuelle Laeufe)
                              echte Werte in Ruhe, ersetzt nur leere oder
                              fehlende Zellen. Geht nur, wenn sich seit dem
                              letzten Archiv nachweislich nichts mehr
-                             geaendert hat - sonst wird verweigert.)
+                             geaendert hat - sonst wird verweigert.
+
+                             Ergaenzt dabei auch die Einsatzsekunden fuer
+                             Spieltag 1+2, wo noch leer - per Hybrid: wer
+                             einen der beiden Spieltage komplett verpasst
+                             hat (aus "hp" in "ph" ablesbar), bekommt die
+                             exakte 100/0-Aufteilung, wer beide gespielt
+                             hat 50/50 als akzeptierte Naeherung, weil
+                             Kickbase "sec" nur als Gesamtsumme herausgibt,
+                             nicht pro Spieltag. Ab Spieltag 3 ist es ueber
+                             den normalen Wochenlauf wieder exakt.)
           FIX_PH_ORDER=1    (Einmalkorrektur: der erste BACKFILL_ALL-Lauf
                              hat "ph" in der falschen Reihenfolge gelesen
                              und dadurch Spieltag 1 und 2 vertauscht -
@@ -101,8 +117,8 @@ POOL_CALL_DELAY = 0.25      # Pause zwischen den Pool-Aufrufen, aus Ruecksicht
 PLAYER_FIELDS = [
     "nr", "archived_at", "player_id", "player", "position", "team",
     "market_value", "season_points", "matchday_points", "avg_matchday_points",
-    "matchday_points_per_mio", "prob", "status", "acquired",
-    "purchase_price",
+    "matchday_points_per_mio", "season_seconds", "matchday_seconds",
+    "prob", "status", "acquired", "purchase_price",
 ]
 LEAGUE_FIELDS = [
     "nr", "archived_at", "rank", "manager", "season_points",
@@ -340,6 +356,23 @@ def last_points_by_id(rows):
     return last, count
 
 
+def last_seconds_by_id(rows):
+    """Letzte bekannte season_seconds je player_id, unabhaengig von nr -
+    dasselbe Prinzip wie last_points_by_id, nur fuer die Einsatzsekunden."""
+    last = {}
+    for r in sorted(rows, key=lambda r: int(r["nr"]) if str(r.get("nr", "")).isdigit() else 0):
+        pid = r.get("player_id")
+        if not pid:
+            continue
+        try:
+            sec = float(r["season_seconds"])
+        except (KeyError, TypeError, ValueError):
+            sec = None
+        if sec is not None:
+            last[pid] = sec
+    return last
+
+
 def num(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
@@ -347,6 +380,31 @@ def num(v):
 # --------------------------------------------------------------------------
 # Einmalnachtrag: exakte Punkte je Spieltag ueber die Live-Punktehistorie
 # --------------------------------------------------------------------------
+
+def _seconds_split(ph, sec_total):
+    """Teilt die Gesamt-Einsatzsekunden (aus "sec", die ausserhalb von "ph"
+    steht und nur als Summe existiert) auf Spieltag 1 und 2 auf, anhand der
+    "hp"-Flags in ph (chronologisch, Index 0 = Spieltag 1, siehe Kommentar
+    bei backfill_all_matchdays):
+      - genau ein Spieltag gespielt: alle Sekunden auf diesen Spieltag, der
+        andere bekommt 0 - das ist exakt, kein Naeherungswert.
+      - beide Spieltage gespielt: 50/50 aufgeteilt, weil Kickbase die
+        Sekunden nicht einzeln pro Spieltag herausgibt, nur als Summe. Auf
+        Wunsch akzeptierte Naeherung, ab Spieltag 3 ist es wieder exakt.
+      - keiner der beiden Spieltage gespielt: 0/0.
+    Gibt (sekunden_spieltag1, sekunden_spieltag2) zurueck."""
+    hp1 = bool(ph[0].get("hp")) if len(ph) > 0 else False
+    hp2 = bool(ph[1].get("hp")) if len(ph) > 1 else False
+    sec_total = int(sec_total or 0)
+    if hp1 and hp2:
+        md1 = sec_total // 2
+        return md1, sec_total - md1
+    if hp1 and not hp2:
+        return sec_total, 0
+    if hp2 and not hp1:
+        return 0, sec_total
+    return 0, 0
+
 
 def backfill_all_matchdays(repo, token, league, squad_players, hist_p,
                            kb_email, kb_password, dry):
@@ -361,6 +419,14 @@ def backfill_all_matchdays(repo, token, league, squad_players, hist_p,
     Zeilen mit einer bereits vorhandenen echten Punktzahl werden nicht
     angefasst. Nur fehlende oder leere Zellen (nie gespielter Pool, oder
     ein vorheriger Versuch ohne Ergebnis) werden ergaenzt bzw. ersetzt.
+
+    Ergaenzt ausserdem, wo noch leer, die Einsatzsekunden (season_seconds/
+    matchday_seconds) fuer Spieltag 1+2 - per Hybrid: wer einen der beiden
+    Spieltage komplett verpasst hat, bekommt die exakte Aufteilung (100/0),
+    wer beide gespielt hat, 50/50 als akzeptierte Naeherung (Kickbase gibt
+    "sec" nur als Gesamtsumme heraus, nicht pro Spieltag). Ab Spieltag 3
+    laeuft das ganz normal ueber main() und ist wieder exakt (Differenz aus
+    der laufenden Summe).
 
     Sicherheitscheck: nur sinnvoll, wenn sich seit dem letzten Archiv
     nichts mehr geaendert hat, sonst wuerde "ph" schon einen weiteren
@@ -419,6 +485,7 @@ def backfill_all_matchdays(repo, token, league, squad_players, hist_p,
     stale_keys = set()
 
     new_rows = []
+    sec_split_by_pid = {}   # pid -> {1: (season_sec, md_sec), 2: (season_sec, md_sec)}
     for pid in all_ids:
         info = detail.get(pid)
         if not info:
@@ -429,6 +496,10 @@ def backfill_all_matchdays(repo, token, league, squad_players, hist_p,
         ph = list(reversed(info.get("ph") or []))
         base = base_by_id.get(pid) or {}
         mv = num(base.get("mv"))
+
+        md_sec1, md_sec2 = _seconds_split(ph, info.get("sec"))
+        sec_split_by_pid[pid] = {1: (md_sec1, md_sec1), 2: (md_sec1 + md_sec2, md_sec2)}
+
         cum = 0.0
         for i, entry in enumerate(ph):
             nr_i = i + 1
@@ -440,6 +511,7 @@ def backfill_all_matchdays(repo, token, league, squad_players, hist_p,
                 continue  # echter Wert schon da, nicht anfassen
             if key in existing_any:
                 stale_keys.add(key)  # leere Zeile von einem frueheren Versuch
+            season_sec, md_sec = sec_split_by_pid[pid].get(nr_i, ("", ""))
             new_rows.append({
                 "nr": nr_i,
                 "archived_at": stamp_by_nr.get(str(nr_i), ""),
@@ -453,6 +525,8 @@ def backfill_all_matchdays(repo, token, league, squad_players, hist_p,
                 "avg_matchday_points": round(cum / nr_i, 1),
                 "matchday_points_per_mio": (round(md_pts / (mv / 1_000_000), 1)
                                             if mv else ""),
+                "season_seconds": season_sec,
+                "matchday_seconds": md_sec,
                 "prob": base.get("prob", ""),
                 "status": base.get("status_text", ""),
                 "acquired": (squad_by_id.get(pid) or {}).get("acquired", ""),
@@ -461,12 +535,32 @@ def backfill_all_matchdays(repo, token, league, squad_players, hist_p,
                 else "",
             })
 
+    # Bereits vorhandene Zeilen (echte Kaderarchive oder vorheriger
+    # Punkte-Nachtrag), denen nur noch die Einsatzsekunden fehlen, werden
+    # in-place ergaenzt statt dupliziert.
+    sec_filled = 0
+    for r in hist_p:
+        if str(r.get("nr")) not in ("1", "2"):
+            continue
+        if r.get("season_seconds") not in (None, ""):
+            continue
+        split = sec_split_by_pid.get(r.get("player_id"))
+        if not split:
+            continue
+        season_sec, md_sec = split.get(int(r["nr"]), ("", ""))
+        if season_sec == "":
+            continue
+        r["season_seconds"] = season_sec
+        r["matchday_seconds"] = md_sec
+        sec_filled += 1
+
     if failed:
         print(f"  {len(failed)} Spieler ohne Antwort (Abfrage fehlgeschlagen), "
               "bleiben unveraendert, koennen spaeter nochmal nachgetragen werden.")
 
-    if not new_rows:
-        print("Nichts zu tun, alle Zeilen mit echten Punkten schon vorhanden.")
+    if not new_rows and not sec_filled:
+        print("Nichts zu tun, alle Zeilen mit echten Punkten und Einsatzsekunden "
+              "schon vorhanden.")
         return
 
     if stale_keys:
@@ -479,8 +573,11 @@ def backfill_all_matchdays(repo, token, league, squad_players, hist_p,
     by_nr = {}
     for r in new_rows:
         by_nr[r["nr"]] = by_nr.get(r["nr"], 0) + 1
-    print(f"\n{len(new_rows)} Zeilen nachgetragen ({', '.join(f'Spieltag {k}: {v}' for k, v in sorted(by_nr.items()))}), "
-          f"CSV jetzt {len(csv_p)} Zeichen")
+    if new_rows:
+        print(f"\n{len(new_rows)} Zeilen nachgetragen ({', '.join(f'Spieltag {k}: {v}' for k, v in sorted(by_nr.items()))}), "
+              f"CSV jetzt {len(csv_p)} Zeichen")
+    if sec_filled:
+        print(f"{sec_filled} bestehende Zeilen um Einsatzsekunden ergaenzt.")
 
     if dry:
         print("\nDRY_RUN, nichts geschrieben. Vorschau:")
@@ -506,7 +603,7 @@ def backfill_all_matchdays(repo, token, league, squad_players, hist_p,
 # rein rechnerische Korrektur aus den schon archivierten Zahlen, ohne
 # nochmal bei Kickbase nachzufragen.
 #
-# TRUST_PH_FIX sind die Originalwerte der beiden echten woechentlichen
+# TRUST sind die Originalwerte der beiden echten woechentlichen
 # Kader-Laeufe (vor jedem Nachtrag geschrieben, "ph" kommt darin gar nicht
 # vor, also niemals von diesem Bug betroffen) - der Ankerpunkt, an dem
 # sich die Korrektur fuer den Rest des Pools ausrichtet.
@@ -709,6 +806,7 @@ def main():
     hist_l = parse_csv(gh_read(repo, token, "data/history_league.csv"), LEAGUE_FIELDS)
     prev_nr = last_nr(hist_p)
     prev_pts_by_id, archived_count = last_points_by_id(hist_p)
+    prev_secs_by_id = last_seconds_by_id(hist_p)
     prev_mgr = snapshot(hist_l, last_nr(hist_l), "manager", "season_points")
     print(f"Bisher archiviert: {prev_nr} Spieltage, "
           f"{len(hist_p)} Spielerzeilen, {len(hist_l)} Managerzeilen")
@@ -782,11 +880,13 @@ def main():
     def build_row(pid, base, is_squad):
         season = num(base.get("p"))
         ap = num(base.get("ap"))
+        sec = num(base.get("sec"))
         if not is_squad:
             live = pool_points.get(pid)
             if live:
                 season = num(live.get("p"))
                 ap = num(live.get("ap"))
+                sec = num(live.get("sec"))
         mv = num(base.get("mv"))
         md = None
         if season is not None:
@@ -799,6 +899,12 @@ def main():
                 md = season
         cnt = archived_count.get(pid, 0) + (1 if season is not None else 0)
         avg = round(season / cnt, 1) if season is not None and cnt else ""
+        # Einsatzsekunden: exakte Differenz zur letzten bekannten Summe, wie
+        # bei den Punkten frueher auch (bevor "ph" gefunden wurde). Fuer die
+        # allererste Archivzeile eines Spielers gibt es keinen Kurzschluss
+        # wie bei den Punkten (kein "ap"-Aequivalent fuer Sekunden), die
+        # bleibt also leer statt geschaetzt.
+        md_sec = sec - prev_secs_by_id[pid] if (sec is not None and pid in prev_secs_by_id) else None
         sq = squad_by_id.get(pid)
         return {
             "nr": nr,
@@ -813,6 +919,8 @@ def main():
             "avg_matchday_points": avg,
             "matchday_points_per_mio": (round(md / (mv / 1_000_000), 1)
                                         if md is not None and mv else ""),
+            "season_seconds": int(sec) if sec is not None else "",
+            "matchday_seconds": int(md_sec) if md_sec is not None else "",
             "prob": base.get("prob", ""),
             "status": base.get("status_text", ""),
             "acquired": (sq or {}).get("acquired", ""),
