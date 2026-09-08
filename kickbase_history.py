@@ -2,7 +2,8 @@
 """
 Kickbase Wochenarchiv.
 
-Haengt einmal pro Spieltag den Stand von Kader und Ligatabelle an zwei CSV-
+Haengt einmal pro Spieltag den Stand von Kader, Ligatabelle und dem
+GESAMTEN Spielerpool (rund 462 Spieler aller 18 Vereine) an zwei CSV-
 Dateien im Daten-Repo an. Schreibt nur an, ueberschreibt nie.
 
 Warum ein eigenes Skript und kein Chat: ein Chat kann nicht ins Repo
@@ -10,18 +11,34 @@ schreiben, und ein Memory-Eintrag laeuft ueber eine Saison in sein
 Groessenlimit. Der Workflow macht es maschinell, der Montagschat liest
 danach nur noch.
 
-Warum die Punkte als Differenz: das Feld p in squad.json ist die
-SAISONSUMME des Spielers, nicht die Punktzahl des letzten Spieltags. Nach
-dem ersten Spieltag sind p und ap zufaellig gleich, ab dem zweiten laufen
+Warum die Punkte als Differenz: die Saisonsumme eines Spielers ist die
+SAISONSUMME, nicht die Punktzahl des letzten Spieltags. Nach dem ersten
+Spieltag sind Summe und Schnittwert zufaellig gleich, ab dem zweiten laufen
 sie auseinander. Die Spieltagspunkte ergeben sich deshalb aus der Differenz
-zum letzten archivierten Stand. recent_form taugt dafuer nicht: dort stehen
-je nach Spieler noch Spieltage der Vorsaison oder einer anderen Liga.
+zum letzten archivierten Stand. recent_form/ap taugen dafuer nicht: dort
+stehen je nach Spieler noch Werte der Vorsaison oder ein Punkteschnitt,
+keine Saisonsumme.
+
+Woher die Saisonpunkte kommen:
+  - Fuer die eigenen 13 Kaderspieler direkt aus data/squad.json (Feld p).
+    Kein Zusatzaufruf noetig, funktioniert auch wenn Kickbase gerade nicht
+    erreichbar ist.
+  - Fuer den Rest des Pools (data/players.json enthaelt nur Marktwert und
+    einen Punkteschnitt, keine Saisonsumme) einzeln live bei Kickbase ueber
+    /leagues/{lid}/players/{pid}. Dafuer wird einmal eingeloggt. Schlaegt
+    der Login fehl, wird trotzdem archiviert, nur ohne Pool-Punkte fuer
+    diese eine Woche - das Kader-Archiv haengt nie von Kickbase-Live ab.
 
 Erzeugt:
-  data/history_players.csv  eine Zeile je Spieler und Spieltag
+  data/history_players.csv  eine Zeile je Spieler und Spieltag (ab Spieltag
+                             3 der gesamte Pool, Spieltag 1+2 nur Kader,
+                             weil die Pool-Daten von damals nicht
+                             rueckwirkend geholt werden koennen)
   data/history_league.csv   eine Zeile je Manager und Spieltag
 
 Secrets: DATA_REPO, DATA_TOKEN
+          KICKBASE_EMAIL, KICKBASE_PASSWORD (fuer die Pool-Punkte; fehlen
+          sie, wird trotzdem archiviert, nur ohne Pool-Punkte)
 Optional: ARCHIVE_FORCE=1  (Zeitfenster ignorieren, fuer manuelle Laeufe)
           DRY_RUN=1        (nichts schreiben, nur zeigen)
 """
@@ -32,19 +49,29 @@ import io
 import json
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import requests
+from requests.adapters import HTTPAdapter
+
+try:
+    from urllib3.util.retry import Retry
+except ImportError:  # very old urllib3
+    from requests.packages.urllib3.util.retry import Retry
 
 TZ = ZoneInfo("Europe/Berlin")
 TIMEOUT = 30
 MAX_DATA_AGE_HOURS = 8      # aelter heisst: der Dump laeuft nicht mehr
 API = "https://api.github.com"
+KB_BASE = "https://api.kickbase.com/v4"
+KB_TIMEOUT = 25
+POOL_CALL_DELAY = 0.25      # Pause zwischen den Pool-Aufrufen, aus Ruecksicht
 
 PLAYER_FIELDS = [
     "nr", "archived_at", "player_id", "player", "position", "team",
-    "market_value", "season_points", "matchday_points",
+    "market_value", "season_points", "matchday_points", "avg_matchday_points",
     "matchday_points_per_mio", "prob", "status", "acquired",
     "purchase_price",
 ]
@@ -112,6 +139,101 @@ def gh_put(repo, token, path, content, message):
 
 
 # --------------------------------------------------------------------------
+# Kickbase live (nur fuer die Pool-Punkte)
+# --------------------------------------------------------------------------
+
+def _build_retry():
+    """Retry policy that survives Kickbase rate limits and GitHub hiccups.
+
+    urllib3 renamed method_whitelist to allowed_methods in 1.26, and the
+    runner image is not something we control, so both spellings are tried."""
+    methods = frozenset(["GET", "POST", "PUT", "PATCH"])
+    common = dict(
+        total=4,
+        connect=3,
+        read=3,
+        status=4,
+        backoff_factor=1.5,                     # 0s, 1.5s, 3s, 6s
+        status_forcelist=(429, 500, 502, 503, 504),
+        raise_on_status=False,
+        respect_retry_after_header=True,
+    )
+    try:
+        return Retry(allowed_methods=methods, **common)
+    except TypeError:
+        return Retry(method_whitelist=methods, **common)
+
+
+def _new_kb_session():
+    s = requests.Session()
+    adapter = HTTPAdapter(max_retries=_build_retry(), pool_maxsize=20)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    return s
+
+
+def kb_login(email, password, attempts=3):
+    """Login bei Kickbase. Gibt bei Erfolg die eingeloggte Session zurueck,
+    sonst None - kein sys.exit, denn ein gescheiterter Login soll das
+    Kader-Archiv nicht mitreissen."""
+    s = _new_kb_session()
+    last = None
+    for attempt in range(1, attempts + 1):
+        try:
+            r = s.post(
+                f"{KB_BASE}/user/login",
+                json={"em": email, "pass": password, "loy": False, "rep": {}},
+                headers={"Content-Type": "application/json"},
+                timeout=KB_TIMEOUT,
+            )
+        except Exception as e:
+            last = f"Verbindungsfehler: {e}"
+            print(f"  Login-Versuch {attempt}/{attempts} fehlgeschlagen: {last}")
+            time.sleep(5 * attempt)
+            continue
+
+        if r.status_code == 200:
+            token = (r.json() or {}).get("tkn") or (r.json() or {}).get("token")
+            if token:
+                s.headers.update({"Authorization": f"Bearer {token}"})
+                return s
+            last = "Kein Token in der Login-Antwort"
+        else:
+            last = f"status {r.status_code}: {r.text[:200]}"
+
+        print(f"  Login-Versuch {attempt}/{attempts} fehlgeschlagen: {last}")
+        if attempt < attempts:
+            time.sleep(5 * attempt)
+
+    print(f"  Login bei Kickbase endgueltig fehlgeschlagen: {last}")
+    return None
+
+
+def kb_fetch_pool_points(session, lid, player_ids):
+    """Saisonpunkte (p) und Punkteschnitt (ap) je Spieler-ID, live geholt.
+
+    Ein einzelner fehlgeschlagener Spieler killt den Rest nicht - die ID
+    wird uebersprungen und faellt am Ende der Ausgabe auf."""
+    points, failed = {}, []
+    total = len(player_ids)
+    for idx, pid in enumerate(player_ids, 1):
+        try:
+            r = session.get(f"{KB_BASE}/leagues/{lid}/players/{pid}",
+                            timeout=KB_TIMEOUT)
+            if r.status_code == 200:
+                d = r.json() or {}
+                points[pid] = {"p": d.get("p"), "ap": d.get("ap")}
+            else:
+                failed.append(pid)
+        except Exception:
+            failed.append(pid)
+        if idx % 50 == 0 or idx == total:
+            print(f"  Pool-Punkte: {idx}/{total} geholt, {len(failed)} fehlgeschlagen")
+        time.sleep(POOL_CALL_DELAY)
+    return points, failed
+
+
+# --------------------------------------------------------------------------
 # CSV
 # --------------------------------------------------------------------------
 
@@ -149,6 +271,26 @@ def snapshot(rows, nr, key, value_field):
     return out
 
 
+def last_points_by_id(rows):
+    """Letzte bekannte season_points je player_id, unabhaengig von nr -
+    damit ein Spieler, der mal eine Woche aussetzt, seine Historie nicht
+    verliert. Zusaetzlich die Anzahl bisheriger Archivzeilen je Spieler,
+    fuer den Durchschnitt."""
+    last, count = {}, {}
+    for r in sorted(rows, key=lambda r: int(r["nr"]) if str(r.get("nr", "")).isdigit() else 0):
+        pid = r.get("player_id")
+        if not pid:
+            continue
+        try:
+            sp = float(r["season_points"])
+        except (KeyError, TypeError, ValueError):
+            sp = None
+        if sp is not None:
+            last[pid] = sp
+            count[pid] = count.get(pid, 0) + 1
+    return last, count
+
+
 def num(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
 
@@ -160,6 +302,8 @@ def num(v):
 def main():
     repo = os.environ.get("DATA_REPO")
     token = os.environ.get("DATA_TOKEN")
+    kb_email = os.environ.get("KICKBASE_EMAIL")
+    kb_password = os.environ.get("KICKBASE_PASSWORD")
     force = os.environ.get("ARCHIVE_FORCE") == "1"
     dry = os.environ.get("DRY_RUN") == "1"
     if not (repo and token):
@@ -196,27 +340,31 @@ def main():
                  "Der Dump laeuft offenbar nicht. Es wird nichts archiviert, "
                  "damit kein falscher Spieltag ins Archiv wandert.")
 
-    players = squad.get("players") or []
+    squad_players = squad.get("players") or []
     ranking = league.get("ranking") or []
-    if not players or not ranking:
+    if not squad_players or not ranking:
         sys.exit("Kader oder Tabelle leer, Abbruch.")
 
     hist_p = parse_csv(gh_read(repo, token, "data/history_players.csv"), PLAYER_FIELDS)
     hist_l = parse_csv(gh_read(repo, token, "data/history_league.csv"), LEAGUE_FIELDS)
     prev_nr = last_nr(hist_p)
-    prev_pts = snapshot(hist_p, prev_nr, "player_id", "season_points")
+    prev_pts_by_id, archived_count = last_points_by_id(hist_p)
     prev_mgr = snapshot(hist_l, last_nr(hist_l), "manager", "season_points")
     print(f"Bisher archiviert: {prev_nr} Spieltage, "
           f"{len(hist_p)} Spielerzeilen, {len(hist_l)} Managerzeilen")
 
-    # Kein neuer Spieltag? Dann nicht anhaengen. Waehrend einer Laenderspiel-
-    # pause aendert sich keine einzige Saisonpunktzahl, und ein Archiv mit
-    # Leerzeilen waere schlimmer als eine Luecke.
+    # Kein neuer Spieltag? Dann nicht anhaengen, und schon gar nicht bei
+    # Kickbase einloggen und 449 Spieler abfragen. Waehrend einer
+    # Laenderspielpause aendert sich keine einzige Saisonpunktzahl, und ein
+    # Archiv mit Leerzeilen waere schlimmer als eine Luecke. Die Pruefung
+    # laeuft bewusst nur auf dem Kader (schon geladen, kostenlos).
     if prev_nr:
-        changed = [p for p in players
+        squad_prev = {str(p.get("i")): prev_pts_by_id[str(p.get("i"))]
+                      for p in squad_players if str(p.get("i")) in prev_pts_by_id}
+        changed = [p for p in squad_players
                    if num(p.get("p")) is not None
-                   and str(p.get("i")) in prev_pts
-                   and abs(num(p["p"]) - prev_pts[str(p.get("i"))]) > 0.001]
+                   and str(p.get("i")) in squad_prev
+                   and abs(num(p["p"]) - squad_prev[str(p.get("i"))]) > 0.001]
         mgr_changed = any(
             num(u.get("sp")) is not None and u.get("n") in prev_mgr
             and abs(num(u["sp"]) - prev_mgr[u["n"]]) > 0.001
@@ -226,43 +374,100 @@ def main():
             print("Keine einzige Punktzahl hat sich seit dem letzten Archiv "
                   "geaendert. Es wurde kein Spieltag gespielt, nichts angehaengt.")
             return
-        print(f"{len(changed)} Spieler mit veraenderter Punktzahl seit Spieltag {prev_nr}")
+        print(f"{len(changed)} Kaderspieler mit veraenderter Punktzahl seit Spieltag {prev_nr}")
 
     nr = prev_nr + 1
     stamp = now_local.isoformat(timespec="seconds")
-    first = prev_nr == 0
 
-    new_p = []
-    for p in players:
-        pid = str(p.get("i"))
-        season = num(p.get("p"))
-        mv = num(p.get("mv"))
+    # ---- Punktequelle je Spieler zusammenstellen ----
+    # Kader: p direkt aus squad.json, kein Zusatzaufruf.
+    squad_by_id = {str(p.get("i")): p for p in squad_players}
+    pool_points = {}
+    pool_failed = []
+
+    players_raw = gh_read(repo, token, "data/players.json")
+    pool = []
+    if players_raw:
+        try:
+            pool = json.loads(players_raw).get("players") or []
+        except Exception as e:
+            print(f"  players.json nicht lesbar: {e}")
+    else:
+        print("  players.json nicht erreichbar, Archiv bleibt diese Woche kaderweit.")
+
+    pool_ids_needed = [str(p.get("i")) for p in pool
+                       if p.get("i") and str(p.get("i")) not in squad_by_id]
+
+    lid = str((league.get("league") or {}).get("i") or "")
+    if pool_ids_needed and lid and kb_email and kb_password:
+        print(f"Logge bei Kickbase ein, um Saisonpunkte fuer "
+              f"{len(pool_ids_needed)} Pool-Spieler zu holen...")
+        kb_session = kb_login(kb_email, kb_password)
+        if kb_session:
+            pool_points, pool_failed = kb_fetch_pool_points(kb_session, lid, pool_ids_needed)
+        else:
+            print("  Kein Login moeglich, Pool bleibt diese Woche ohne Saisonpunkte.")
+    elif pool_ids_needed:
+        print("  KICKBASE_EMAIL/KICKBASE_PASSWORD fehlen oder keine Liga-ID, "
+              "Pool bleibt diese Woche ohne Saisonpunkte.")
+
+    def build_row(pid, base, is_squad):
+        season = num(base.get("p"))
+        ap = num(base.get("ap"))
+        if not is_squad:
+            live = pool_points.get(pid)
+            if live:
+                season = num(live.get("p"))
+                ap = num(live.get("ap"))
+        mv = num(base.get("mv"))
         md = None
         if season is not None:
-            if pid in prev_pts:
-                md = season - prev_pts[pid]
-            elif first and num(p.get("ap")) is not None and abs(season - p["ap"]) < 0.001:
-                # p == ap heisst: genau ein Spieltag gespielt, die Saisonsumme
-                # IST der Spieltagswert. Kein Schaetzen, sondern ablesbar.
+            if pid in prev_pts_by_id:
+                md = season - prev_pts_by_id[pid]
+            elif pid not in archived_count and ap is not None and abs(season - ap) < 0.001:
+                # p == ap heisst: genau ein Spieltag gespielt (fuer diesen
+                # Spieler die allererste Archivzeile), die Saisonsumme IST
+                # der Spieltagswert. Kein Schaetzen, sondern ablesbar.
                 md = season
-        new_p.append({
+        cnt = archived_count.get(pid, 0) + (1 if season is not None else 0)
+        avg = round(season / cnt, 1) if season is not None and cnt else ""
+        sq = squad_by_id.get(pid)
+        return {
             "nr": nr,
             "archived_at": stamp,
             "player_id": pid,
-            "player": p.get("name") or p.get("n"),
-            "position": p.get("position_text"),
-            "team": p.get("team") or p.get("tn"),
+            "player": base.get("name") or base.get("n"),
+            "position": base.get("position_text"),
+            "team": base.get("team") or base.get("tn"),
             "market_value": int(mv) if mv is not None else "",
             "season_points": int(season) if season is not None else "",
             "matchday_points": int(md) if md is not None else "",
+            "avg_matchday_points": avg,
             "matchday_points_per_mio": (round(md / (mv / 1_000_000), 1)
                                         if md is not None and mv else ""),
-            "prob": p.get("prob", ""),
-            "status": p.get("status_text", ""),
-            "acquired": p.get("acquired", ""),
-            "purchase_price": int(p["purchase_price"])
-            if num(p.get("purchase_price")) is not None else "",
-        })
+            "prob": base.get("prob", ""),
+            "status": base.get("status_text", ""),
+            "acquired": (sq or {}).get("acquired", ""),
+            "purchase_price": int(sq["purchase_price"])
+            if sq and num(sq.get("purchase_price")) is not None else "",
+        }
+
+    new_p = []
+    seen_ids = set()
+    for p in squad_players:
+        pid = str(p.get("i"))
+        seen_ids.add(pid)
+        new_p.append(build_row(pid, p, is_squad=True))
+    for p in pool:
+        pid = str(p.get("i") or "")
+        if not pid or pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        new_p.append(build_row(pid, p, is_squad=False))
+
+    if pool_failed:
+        print(f"  {len(pool_failed)} Pool-Spieler ohne Saisonpunkte diese Woche "
+              f"(einzelne Abfrage fehlgeschlagen), Basisdaten trotzdem archiviert.")
 
     my_place = (league.get("league") or {}).get("pl")
     budget = num((league.get("me") or {}).get("b"))
@@ -303,8 +508,9 @@ def main():
         print("  Erster Lauf: Basiszeile gesetzt, Spieltagspunkte gibt es ab "
               "dem naechsten Montag als Differenz.")
 
-    print(f"\n{len(new_p)} Spielerzeilen und {len(new_l)} Managerzeilen neu, "
-          f"CSV jetzt {len(csv_p)} und {len(csv_l)} Zeichen")
+    print(f"\n{len(new_p)} Spielerzeilen ({len(squad_players)} Kader, "
+          f"{len(new_p) - len(squad_players)} Pool) und {len(new_l)} "
+          f"Managerzeilen neu, CSV jetzt {len(csv_p)} und {len(csv_l)} Zeichen")
 
     if dry:
         print("\nDRY_RUN, nichts geschrieben. Vorschau:")
