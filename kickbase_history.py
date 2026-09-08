@@ -41,6 +41,17 @@ Secrets: DATA_REPO, DATA_TOKEN
           sie, wird trotzdem archiviert, nur ohne Pool-Punkte)
 Optional: ARCHIVE_FORCE=1  (Zeitfenster ignorieren, fuer manuelle Laeufe)
           DRY_RUN=1        (nichts schreiben, nur zeigen)
+          TEST_SKIP_CHANGE_CHECK=1  (Testlauf: Login+Pool-Abfrage wirklich
+                             ausfuehren, auch ohne neuen Spieltag - nur
+                             zusammen mit DRY_RUN=1 wirksam, sonst ignoriert)
+          BACKFILL_NR=<nr>  (Einmalnachtrag: ergaenzt einen BEREITS
+                             archivierten Spieltag um die fehlenden
+                             Pool-Spieler, mit live geholten, aktuellen
+                             Saisonpunkten. Geht nur, wenn <nr> der letzte
+                             archivierte Spieltag ist und sich seither
+                             nachweislich nichts mehr geaendert hat - sonst
+                             waeren die Punkte falsch und der Nachtrag wird
+                             verweigert.)
 """
 
 import base64
@@ -296,6 +307,148 @@ def num(v):
 
 
 # --------------------------------------------------------------------------
+# Einmalnachtrag fuer einen bereits archivierten Spieltag
+# --------------------------------------------------------------------------
+
+def backfill_pool(repo, token, league, squad_players, ranking, hist_p, hist_l,
+                  target_nr, kb_email, kb_password, dry):
+    """Ergaenzt einen BEREITS archivierten Spieltag um die fehlenden
+    Pool-Spieler, mit live geholten, aktuellen Saisonpunkten.
+
+    Das geht nur korrekt, wenn target_nr der letzte archivierte Spieltag
+    ist UND sich seither nachweislich nichts mehr geaendert hat - sonst
+    waeren die JETZT geholten Punkte nicht mehr die von damals, sondern
+    schon die eines spaeteren Spieltags. Beide Bedingungen werden geprueft,
+    sonst wird der Nachtrag verweigert statt falsche Zahlen zu schreiben."""
+    try:
+        target_nr = int(target_nr)
+    except ValueError:
+        print(f"BACKFILL_NR={target_nr!r} ist keine Zahl, abgebrochen.")
+        return
+
+    last = last_nr(hist_p)
+    if target_nr != last:
+        print(f"BACKFILL_NR={target_nr} ist nicht der letzte archivierte "
+              f"Spieltag ({last}). Ein Nachtrag ist nur fuer den letzten "
+              "Spieltag sicher, sonst waeren die live geholten Punkte "
+              "nicht mehr die von damals. Abgebrochen.")
+        return
+
+    target_pts = {r.get("player_id"): num(float(r["season_points"]))
+                  for r in hist_p
+                  if str(r.get("nr")) == str(target_nr) and r.get("season_points")}
+    squad_unchanged = all(
+        abs(num(p.get("p")) - target_pts[str(p.get("i"))]) < 0.001
+        for p in squad_players
+        if num(p.get("p")) is not None and str(p.get("i")) in target_pts
+    )
+    mgr_snapshot = snapshot(hist_l, target_nr, "manager", "season_points")
+    mgr_unchanged = all(
+        abs(num(u.get("sp")) - mgr_snapshot[u["n"]]) < 0.001
+        for u in ranking
+        if num(u.get("sp")) is not None and u.get("n") in mgr_snapshot
+    )
+    if not (squad_unchanged and mgr_unchanged):
+        print(f"Seit Spieltag {target_nr} hat sich etwas geaendert (Kader "
+              "oder Tabelle). Ein Nachtrag waere nicht mehr korrekt, "
+              "abgebrochen.")
+        return
+
+    existing_ids = {r.get("player_id") for r in hist_p if str(r.get("nr")) == str(target_nr)}
+    stamp = next((r.get("archived_at") for r in hist_p
+                  if str(r.get("nr")) == str(target_nr)), None)
+    if not stamp:
+        print("Kein archived_at fuer diesen Spieltag gefunden, abgebrochen.")
+        return
+
+    players_raw = gh_read(repo, token, "data/players.json")
+    if not players_raw:
+        print("players.json nicht erreichbar, Nachtrag nicht moeglich.")
+        return
+    pool = json.loads(players_raw).get("players") or []
+    pool_by_id = {str(p.get("i")): p for p in pool if p.get("i")}
+    missing_ids = [pid for pid in pool_by_id if pid not in existing_ids]
+    if not missing_ids:
+        print(f"Spieltag {target_nr} hat schon alle Pool-Spieler, nichts zu tun.")
+        return
+
+    lid = str((league.get("league") or {}).get("i") or "")
+    if not (lid and kb_email and kb_password):
+        print("Liga-ID oder Kickbase-Zugangsdaten fehlen, Nachtrag nicht moeglich.")
+        return
+
+    print(f"Nachtrag Spieltag {target_nr}: {len(missing_ids)} fehlende "
+          f"Pool-Spieler, Login bei Kickbase...")
+    kb_session = kb_login(kb_email, kb_password)
+    if not kb_session:
+        print("Login fehlgeschlagen, Nachtrag abgebrochen.")
+        return
+    pool_points, pool_failed = kb_fetch_pool_points(kb_session, lid, missing_ids)
+
+    # Fuer Differenz und Durchschnitt zaehlt nur, was VOR diesem Spieltag
+    # schon archiviert war (bei Spieltag 2 also nur Spieltag 1, und da war
+    # der Pool noch nicht drin - die meisten Nachtragszeilen sind also die
+    # persoenliche erste Archivzeile des jeweiligen Spielers).
+    prior_rows = [r for r in hist_p
+                  if str(r.get("nr", "")).isdigit() and int(r["nr"]) < target_nr]
+    prior_pts, prior_count = last_points_by_id(prior_rows)
+
+    new_rows = []
+    for pid in missing_ids:
+        base = pool_by_id.get(pid) or {}
+        live = pool_points.get(pid)
+        season = num(live.get("p")) if live else None
+        ap = num(live.get("ap")) if live else None
+        mv = num(base.get("mv"))
+        md = None
+        if season is not None:
+            if pid in prior_pts:
+                md = season - prior_pts[pid]
+            elif ap is not None and abs(season - ap) < 0.001:
+                md = season
+        cnt = prior_count.get(pid, 0) + (1 if season is not None else 0)
+        avg = round(season / cnt, 1) if season is not None and cnt else ""
+        new_rows.append({
+            "nr": target_nr,
+            "archived_at": stamp,
+            "player_id": pid,
+            "player": base.get("name") or base.get("n"),
+            "position": base.get("position_text"),
+            "team": base.get("team") or base.get("tn"),
+            "market_value": int(mv) if mv is not None else "",
+            "season_points": int(season) if season is not None else "",
+            "matchday_points": int(md) if md is not None else "",
+            "avg_matchday_points": avg,
+            "matchday_points_per_mio": (round(md / (mv / 1_000_000), 1)
+                                        if md is not None and mv else ""),
+            "prob": base.get("prob", ""),
+            "status": base.get("status_text", ""),
+            "acquired": "",
+            "purchase_price": "",
+        })
+
+    if pool_failed:
+        print(f"  {len(pool_failed)} Spieler ohne Punkte (Abfrage "
+              "fehlgeschlagen), Basisdaten trotzdem ergaenzt.")
+
+    csv_p = render_csv(PLAYER_FIELDS, hist_p + new_rows)
+    print(f"\n{len(new_rows)} Zeilen fuer Spieltag {target_nr} nachgetragen, "
+          f"CSV jetzt {len(csv_p)} Zeichen")
+
+    if dry:
+        print("\nDRY_RUN, nichts geschrieben. Vorschau:")
+        print(render_csv(PLAYER_FIELDS, new_rows[:5]))
+        return
+
+    good, err = gh_put(repo, token, "data/history_players.csv", csv_p,
+                       f"Nachtrag Spieltag {target_nr}: Pool ergaenzt")
+    print(f"  {'OK  ' if good else 'FAIL'} data/history_players.csv" +
+          (f" - {err}" if err else ""))
+    if not good:
+        sys.exit("Nachtrag nicht geschrieben.")
+
+
+# --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
 
@@ -306,11 +459,22 @@ def main():
     kb_password = os.environ.get("KICKBASE_PASSWORD")
     force = os.environ.get("ARCHIVE_FORCE") == "1"
     dry = os.environ.get("DRY_RUN") == "1"
+    # Testlauf: fuehrt Login und Pool-Abfrage wirklich aus, auch wenn sich
+    # noch nichts geaendert hat - fuer den Beweis, dass der Mechanismus
+    # funktioniert, ohne auf den naechsten echten Spieltag zu warten. Nur
+    # zusammen mit DRY_RUN wirksam, sonst koennte eine Phantomzeile (0
+    # Punkte Differenz fuer alle) den naechsten echten Spieltag verfaelschen.
+    skip_change_check = os.environ.get("TEST_SKIP_CHANGE_CHECK") == "1"
+    if skip_change_check and not dry:
+        print("TEST_SKIP_CHANGE_CHECK ignoriert: nur zusammen mit DRY_RUN=1 "
+              "erlaubt, sonst koennte eine Phantomzeile ins Archiv wandern.")
+        skip_change_check = False
+    backfill_nr = os.environ.get("BACKFILL_NR")
     if not (repo and token):
         sys.exit("DATA_REPO und DATA_TOKEN muessen gesetzt sein.")
 
     now_local = datetime.now(TZ)
-    if not force:
+    if not force and not backfill_nr:
         # Der Workflow feuert wegen der Zeitumstellung zweimal; nur die
         # Variante, die in Deutschland auf Montag 23 Uhr faellt, arbeitet.
         if now_local.weekday() != 0 or now_local.hour != 23:
@@ -353,12 +517,17 @@ def main():
     print(f"Bisher archiviert: {prev_nr} Spieltage, "
           f"{len(hist_p)} Spielerzeilen, {len(hist_l)} Managerzeilen")
 
+    if backfill_nr:
+        backfill_pool(repo, token, league, squad_players, ranking, hist_p, hist_l,
+                      backfill_nr, kb_email, kb_password, dry)
+        return
+
     # Kein neuer Spieltag? Dann nicht anhaengen, und schon gar nicht bei
     # Kickbase einloggen und 449 Spieler abfragen. Waehrend einer
     # Laenderspielpause aendert sich keine einzige Saisonpunktzahl, und ein
     # Archiv mit Leerzeilen waere schlimmer als eine Luecke. Die Pruefung
     # laeuft bewusst nur auf dem Kader (schon geladen, kostenlos).
-    if prev_nr:
+    if prev_nr and not skip_change_check:
         squad_prev = {str(p.get("i")): prev_pts_by_id[str(p.get("i"))]
                       for p in squad_players if str(p.get("i")) in prev_pts_by_id}
         changed = [p for p in squad_players
@@ -375,6 +544,9 @@ def main():
                   "geaendert. Es wurde kein Spieltag gespielt, nichts angehaengt.")
             return
         print(f"{len(changed)} Kaderspieler mit veraenderter Punktzahl seit Spieltag {prev_nr}")
+    elif skip_change_check:
+        print("TESTLAUF: Spieltag-Pruefung uebersprungen (kein echter Spieltag). "
+              "Login und Pool-Abfrage laufen live, DRY_RUN verhindert das Schreiben.")
 
     nr = prev_nr + 1
     stamp = now_local.isoformat(timespec="seconds")
