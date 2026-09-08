@@ -18,10 +18,10 @@ on:
         description: "Testlauf: Login+Pool-Abfrage wirklich ausfuehren, auch ohne neuen Spieltag (nur zusammen mit dry_run wirksam)"
         type: boolean
         default: false
-      backfill_nr:
-        description: "Einmalnachtrag: den letzten archivierten Spieltag um den Pool ergaenzen (Nummer eintragen, z.B. 2; leer lassen fuer normalen Lauf)"
-        type: string
-        default: ""
+      backfill_all:
+        description: "Einmalnachtrag: alle bisherigen Spieltage mit exakten Punkten fuer den kompletten Pool ergaenzen"
+        type: boolean
+        default: false
 
 concurrency:
   group: kickbase-archiv
@@ -48,5 +48,5 @@ jobs:
           ARCHIVE_FORCE: ${{ inputs.force && '1' || '' }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           TEST_SKIP_CHANGE_CHECK: ${{ inputs.test_pool_fetch && '1' || '' }}
-          BACKFILL_NR: ${{ inputs.backfill_nr }}
+          BACKFILL_ALL: ${{ inputs.backfill_all && '1' || '' }}
         run: python kickbase_history.py
