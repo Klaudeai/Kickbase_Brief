@@ -45,13 +45,13 @@ Optional: ARCHIVE_FORCE=1  (Zeitfenster ignorieren, fuer manuelle Laeufe)
                              ausfuehren, auch ohne neuen Spieltag - nur
                              zusammen mit DRY_RUN=1 wirksam, sonst ignoriert)
           BACKFILL_NR=<nr>  (Einmalnachtrag: ergaenzt einen BEREITS
-                             archivierten Spieltag um die fehlenden
-                             Pool-Spieler, mit live geholten, aktuellen
-                             Saisonpunkten. Geht nur, wenn <nr> der letzte
-                             archivierte Spieltag ist und sich seither
-                             nachweislich nichts mehr geaendert hat - sonst
-                             waeren die Punkte falsch und der Nachtrag wird
-                             verweigert.)
+                             archivierten Spieltag um die fehlenden oder
+                             leeren Pool-Spieler, mit live geholten,
+                             aktuellen Saisonpunkten. Geht nur, wenn <nr>
+                             der letzte archivierte Spieltag ist und sich
+                             seither nachweislich nichts mehr geaendert
+                             hat - sonst waeren die Punkte falsch und der
+                             Nachtrag wird verweigert.)
 """
 
 import base64
@@ -227,12 +227,16 @@ def kb_fetch_pool_points(session, lid, player_ids):
     wird uebersprungen und faellt am Ende der Ausgabe auf."""
     points, failed = {}, []
     total = len(player_ids)
+    debug_shown = False
     for idx, pid in enumerate(player_ids, 1):
         try:
             r = session.get(f"{KB_BASE}/leagues/{lid}/players/{pid}",
                             timeout=KB_TIMEOUT)
             if r.status_code == 200:
                 d = r.json() or {}
+                if not debug_shown:
+                    print(f"  DEBUG rohe Antwort fuer Spieler {pid}: {json.dumps(d)[:1500]}")
+                    debug_shown = True
                 points[pid] = {"p": d.get("p"), "ap": d.get("ap")}
             else:
                 failed.append(pid)
@@ -312,8 +316,8 @@ def num(v):
 
 def backfill_pool(repo, token, league, squad_players, ranking, hist_p, hist_l,
                   target_nr, kb_email, kb_password, dry):
-    """Ergaenzt einen BEREITS archivierten Spieltag um die fehlenden
-    Pool-Spieler, mit live geholten, aktuellen Saisonpunkten.
+    """Ergaenzt einen BEREITS archivierten Spieltag um die fehlenden oder
+    leeren Pool-Spieler, mit live geholten, aktuellen Saisonpunkten.
 
     Das geht nur korrekt, wenn target_nr der letzte archivierte Spieltag
     ist UND sich seither nachweislich nichts mehr geaendert hat - sonst
@@ -354,7 +358,15 @@ def backfill_pool(repo, token, league, squad_players, ranking, hist_p, hist_l,
               "abgebrochen.")
         return
 
-    existing_ids = {r.get("player_id") for r in hist_p if str(r.get("nr")) == str(target_nr)}
+    # Zeilen mit einer echten Punktzahl bleiben unangetastet. Zeilen OHNE
+    # Punktzahl (z.B. von einem vorherigen Nachtrag, bei dem der Live-Abruf
+    # nichts geliefert hat) gelten als nicht erledigt und werden ersetzt,
+    # nicht verdoppelt.
+    good_ids = {r.get("player_id") for r in hist_p
+                if str(r.get("nr")) == str(target_nr) and r.get("season_points")}
+    blank_row_count = sum(1 for r in hist_p
+                          if str(r.get("nr")) == str(target_nr)
+                          and r.get("player_id") not in good_ids)
     stamp = next((r.get("archived_at") for r in hist_p
                   if str(r.get("nr")) == str(target_nr)), None)
     if not stamp:
@@ -367,10 +379,17 @@ def backfill_pool(repo, token, league, squad_players, ranking, hist_p, hist_l,
         return
     pool = json.loads(players_raw).get("players") or []
     pool_by_id = {str(p.get("i")): p for p in pool if p.get("i")}
-    missing_ids = [pid for pid in pool_by_id if pid not in existing_ids]
+    missing_ids = [pid for pid in pool_by_id if pid not in good_ids]
     if not missing_ids:
-        print(f"Spieltag {target_nr} hat schon alle Pool-Spieler, nichts zu tun.")
+        print(f"Spieltag {target_nr} hat schon alle Pool-Spieler mit echten "
+              "Punkten, nichts zu tun.")
         return
+    if blank_row_count:
+        print(f"  {blank_row_count} leere Zeilen von einem frueheren Versuch "
+              "gefunden, werden ersetzt statt verdoppelt.")
+        hist_p = [r for r in hist_p
+                  if not (str(r.get("nr")) == str(target_nr)
+                          and r.get("player_id") in missing_ids)]
 
     lid = str((league.get("league") or {}).get("i") or "")
     if not (lid and kb_email and kb_password):
