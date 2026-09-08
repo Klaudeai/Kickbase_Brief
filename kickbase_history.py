@@ -3,8 +3,8 @@
 Kickbase Wochenarchiv.
 
 Haengt einmal pro Spieltag den Stand von Kader, Ligatabelle und dem
-GESAMTEN Spielerpool (rund 462 Spieler aller 18 Vereine) an zwei CSV-
-Dateien im Daten-Repo an. Schreibt nur an, ueberschreibt nie.
+GESAMTEN Spielerpool (rund 462 Spieler aller 18 Vereine) an drei... nein,
+an zwei CSV-Dateien im Daten-Repo an. Schreibt nur an, ueberschreibt nie.
 
 Warum ein eigenes Skript und kein Chat: ein Chat kann nicht ins Repo
 schreiben, und ein Memory-Eintrag laeuft ueber eine Saison in sein
@@ -28,12 +28,12 @@ Woher die Saisonpunkte kommen:
     /leagues/{lid}/players/{pid}. Dafuer wird einmal eingeloggt. Schlaegt
     der Login fehl, wird trotzdem archiviert, nur ohne Pool-Punkte fuer
     diese eine Woche - das Kader-Archiv haengt nie von Kickbase-Live ab.
-    Der Endpunkt nennt die Saisonsumme "tp", nicht "p" wie die Kader-/
-    Marktliste, und liefert zusaetzlich "ph": die echten Punkte je
-    einzelnem Spieltag dieser Saison.
 
 Erzeugt:
-  data/history_players.csv  eine Zeile je Spieler und Spieltag
+  data/history_players.csv  eine Zeile je Spieler und Spieltag (ab Spieltag
+                             3 der gesamte Pool, Spieltag 1+2 nur Kader,
+                             weil die Pool-Daten von damals nicht
+                             rueckwirkend geholt werden koennen)
   data/history_league.csv   eine Zeile je Manager und Spieltag
 
 Secrets: DATA_REPO, DATA_TOKEN
@@ -55,6 +55,15 @@ Optional: ARCHIVE_FORCE=1  (Zeitfenster ignorieren, fuer manuelle Laeufe)
                              fehlende Zellen. Geht nur, wenn sich seit dem
                              letzten Archiv nachweislich nichts mehr
                              geaendert hat - sonst wird verweigert.)
+          FIX_PH_ORDER=1    (Einmalkorrektur: der erste BACKFILL_ALL-Lauf
+                             hat "ph" in der falschen Reihenfolge gelesen
+                             und dadurch Spieltag 1 und 2 vertauscht -
+                             behoben, aber die schon geschriebenen Zeilen
+                             muessen einmalig repariert werden. Reine
+                             Rechenkorrektur aus den schon archivierten
+                             Zahlen, kein neuer Kickbase-Aufruf. Idempotent,
+                             ein zweiter Lauf erkennt selbst, dass schon
+                             korrigiert wurde, und tut nichts.)
 """
 
 import base64
@@ -399,7 +408,10 @@ def backfill_all_matchdays(repo, token, league, squad_players, hist_p,
         info = detail.get(pid)
         if not info:
             continue
-        ph = info.get("ph") or []
+        # "ph" liefert Kickbase NEUESTER SPIELTAG ZUERST (Index 0 = aktueller
+        # Spieltag), nicht chronologisch. Umgedreht entspricht Index 0 dann
+        # Spieltag 1.
+        ph = list(reversed(info.get("ph") or []))
         base = base_by_id.get(pid) or {}
         mv = num(base.get("mv"))
         cum = 0.0
@@ -469,6 +481,148 @@ def backfill_all_matchdays(repo, token, league, squad_players, hist_p,
 
 
 # --------------------------------------------------------------------------
+# Einmalkorrektur: der erste BACKFILL_ALL-Lauf hat "ph" in der falschen
+# Reihenfolge gelesen (Index 0 ist der aktuellste Spieltag, nicht Spieltag
+# 1 - siehe Kommentar oben bei backfill_all_matchdays). Dadurch wurden bei
+# allen vom Nachtrag geschriebenen Zeilen Spieltag 1 und 2 vertauscht. Die
+# Summe bei Spieltag 2 (season_points) ist davon NICHT betroffen, eine
+# Summe ist unabhaengig von der Additionsreihenfolge richtig - nur die
+# Aufteilung auf die einzelnen Spieltage war falsch. Deshalb reicht eine
+# rein rechnerische Korrektur aus den schon archivierten Zahlen, ohne
+# nochmal bei Kickbase nachzufragen.
+#
+# TRUST_PH_FIX sind die Originalwerte der beiden echten woechentlichen
+# Kader-Laeufe (vor jedem Nachtrag geschrieben, "ph" kommt darin gar nicht
+# vor, also niemals von diesem Bug betroffen) - der Ankerpunkt, an dem
+# sich die Korrektur fuer den Rest des Pools ausrichtet.
+# --------------------------------------------------------------------------
+
+TRUST_PH_FIX = {
+    ("1", "3102"): (78, "78"),      # Rothe
+    ("1", "1580"): (176, "176"),    # Schwäbe
+    ("1", "4199"): (98, "98"),      # García
+    ("1", "2522"): (149, "149"),    # Raum
+    ("1", "608"): (-46, "-46"),     # Füllkrug
+    ("1", "2560"): (12, "12"),      # Sander
+    ("1", "3470"): (124, "124"),    # Caci
+    ("1", "3183"): (273, "273"),    # Kade
+    ("1", "4596"): (128, "128"),    # Gruda
+    ("1", "10106"): (23, "23"),     # Ljubicic
+    ("1", "11958"): (63, "63"),     # Castro-Montes
+    ("1", "2302"): (61, "61"),      # Jeong
+    ("2", "4199"): (329, "231"),    # García
+    ("2", "2522"): (255, "106"),    # Raum
+    ("2", "608"): (91, "137"),      # Füllkrug
+    ("2", "3470"): (216, "92"),     # Caci
+    ("2", "3183"): (273, "0"),      # Kade
+    ("2", "4596"): (128, "0"),      # Gruda
+    ("2", "3019"): (166, ""),       # Atubolu
+    ("2", "17288"): (130, ""),      # Regeer
+    ("2", "2232"): (373, ""),       # Mwene
+    ("2", "2141"): (471, ""),       # Baku
+    ("2", "8292"): (171, ""),       # Castañeda
+    ("2", "6209"): (172, ""),       # Treu
+    ("2", "78"): (43, ""),          # Hofmann
+}
+
+
+def _numf(v):
+    """Wie num(), aber liest auch aus dem CSV kommende Strings."""
+    if v is None or v == "":
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def fix_ph_order(hist_p):
+    """Korrigiert die vertauschten Spieltag-1/2-Werte aus dem ersten
+    BACKFILL_ALL-Lauf, rein rechnerisch anhand von TRUST_PH_FIX. Gibt die
+    (in-place veraenderte) Zeilenliste und die Anzahl korrigierter Spieler
+    zurueck. Idempotent: ein zweiter Lauf erkennt an einer Referenzzeile,
+    dass schon korrigiert wurde, und tut nichts."""
+    by_pid = {}
+    for r in hist_p:
+        by_pid.setdefault(r.get("player_id"), {})[str(r.get("nr"))] = r
+
+    ref = by_pid.get("3102", {})   # Rothe: garantiert Spieltag-1-Kader (Fall B)
+    ref1, ref2 = ref.get("1"), ref.get("2")
+    if ref1 and ref2:
+        sp1 = _numf(ref1.get("season_points"))
+        sp2 = _numf(ref2.get("season_points"))
+        cur_md2 = _numf(ref2.get("matchday_points"))
+        if sp1 is not None and sp2 is not None:
+            expect_fixed = round(sp2 - sp1, 1)
+            if cur_md2 is not None and abs(cur_md2 - expect_fixed) < 0.5:
+                print("Korrektur war schon angewendet, nichts zu tun.")
+                return hist_p, 0
+            if cur_md2 is None or abs(cur_md2 - sp1) > 0.5:
+                print("Unerwarteter Zustand bei der Referenzpruefung, "
+                      "Korrektur sicherheitshalber abgebrochen.")
+                return hist_p, 0
+
+    changed = 0
+    for pid, d in by_pid.items():
+        r1, r2 = d.get("1"), d.get("2")
+        if not r1 or not r2:
+            continue
+        t1, t2 = TRUST_PH_FIX.get(("1", pid)), TRUST_PH_FIX.get(("2", pid))
+        sp1 = _numf(r1.get("season_points"))
+        sp2 = _numf(r2.get("season_points"))
+        if sp1 is None or sp2 is None:
+            continue
+        if t1 is not None and t2 is not None:
+            continue  # beide Wochen echtes Kaderarchiv, nie von "ph" beruehrt
+        if t1 is not None:
+            # Spieltag 1 bleibt (echt), Spieltag 2 neu aus der (richtigen) Summe
+            r2["matchday_points"] = int(round(sp2 - t1[0]))
+        elif t2 is not None:
+            # Spieltag 2 bleibt (echt), Spieltag 1 neu aus der (richtigen) Summe
+            new_val = int(round(t2[0] - sp1))
+            r1["season_points"] = new_val
+            r1["matchday_points"] = new_val
+            if r2.get("matchday_points") in (None, ""):
+                r2["matchday_points"] = int(round(sp1))
+        else:
+            # ganz normaler Poolspieler, nie im Kader: beide Werte vertauschen
+            old_md2 = _numf(r2.get("matchday_points"))
+            new_val = int(round(old_md2)) if old_md2 is not None else old_md2
+            r1["season_points"] = new_val
+            r1["matchday_points"] = new_val
+            r2["matchday_points"] = int(round(sp1))
+        for r, nr_i in ((r1, 1), (r2, 2)):
+            sp = _numf(r.get("season_points"))
+            if sp is not None:
+                r["avg_matchday_points"] = round(sp / nr_i, 1)
+            mv = _numf(r.get("market_value"))
+            md = _numf(r.get("matchday_points"))
+            r["matchday_points_per_mio"] = (round(md / (mv / 1_000_000), 1)
+                                            if mv and md is not None else "")
+        changed += 1
+    return hist_p, changed
+
+
+def run_fix_ph_order(repo, token, hist_p, dry):
+    fixed, changed = fix_ph_order(hist_p)
+    if not changed:
+        return
+    csv_p = render_csv(PLAYER_FIELDS, fixed)
+    print(f"{changed} Spieler korrigiert (vertauschte Spieltag-1/2-Werte "
+          "repariert), CSV jetzt " + f"{len(csv_p)} Zeichen")
+    if dry:
+        print("DRY_RUN, nichts geschrieben.")
+        return
+    good, err = gh_put(repo, token, "data/history_players.csv", csv_p,
+                       "Korrektur: vertauschte Spieltag-1/2-Werte aus dem "
+                       "ph-Nachtrag repariert")
+    print(f"  {'OK  ' if good else 'FAIL'} data/history_players.csv" +
+          (f" - {err}" if err else ""))
+    if not good:
+        sys.exit("Korrektur nicht geschrieben.")
+
+
+# --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
 
@@ -490,8 +644,15 @@ def main():
               "erlaubt, sonst koennte eine Phantomzeile ins Archiv wandern.")
         skip_change_check = False
     backfill_all = os.environ.get("BACKFILL_ALL") == "1"
+    fix_ph = os.environ.get("FIX_PH_ORDER") == "1"
     if not (repo and token):
         sys.exit("DATA_REPO und DATA_TOKEN muessen gesetzt sein.")
+
+    if fix_ph:
+        # Reine CSV-Korrektur, kein Zeitfenster, kein Kickbase-Login noetig.
+        hist_p = parse_csv(gh_read(repo, token, "data/history_players.csv"), PLAYER_FIELDS)
+        run_fix_ph_order(repo, token, hist_p, dry)
+        return
 
     now_local = datetime.now(TZ)
     if not force and not backfill_all:
