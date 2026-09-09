@@ -12,7 +12,12 @@ on:
     - cron: "5 12 * * *"    # 13:05 MEZ
     - cron: "35 20 * * *"   # 22:35 MESZ, gut 30 Min nach dem Marktwertupdate
     - cron: "35 21 * * *"   # 22:35 MEZ
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      transfer_backfill:
+        description: "Einmalnachtrag: history_transfers.csv so weit rueckwirkend wie moeglich befuellen (nur bei manuellem Lauf wirksam)"
+        type: boolean
+        default: false
 
 # Eigene Gruppe: kein anderer Workflow kann den Volllauf abbrechen, und ein
 # haengender Volllauf legt umgekehrt nicht den Schnellabruf lahm.
@@ -83,7 +88,10 @@ jobs:
     needs: gate
     if: needs.gate.outputs.run == 'yes'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # 30 reichte fuer den normalen Volllauf, aber ein TRANSFER_BACKFILL-Lauf
+    # kann bis zu 250 zusaetzliche Feed-Seiten nachziehen (siehe
+    # TRANSFER_BACKFILL_MAX_PAGES in kickbase_dump.py) - dafuer mehr Luft.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -95,6 +103,7 @@ jobs:
       - name: Volllauf
         env:
           DUMP_MODE: full
+          TRANSFER_BACKFILL: ${{ inputs.transfer_backfill && '1' || '' }}
           KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
           KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
           KICKBASE_LEAGUE_NAME: ${{ secrets.KICKBASE_LEAGUE_NAME }}
@@ -103,4 +112,3 @@ jobs:
           DATA_REPO: ${{ secrets.DATA_REPO }}
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: python kickbase_dump.py
-
