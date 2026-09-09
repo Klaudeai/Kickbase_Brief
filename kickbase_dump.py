@@ -35,12 +35,14 @@ the daily run without data.
 """
 
 import base64
+import csv
 import hashlib
+import io
 import json
 import os
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -65,6 +67,20 @@ FORM_KEYS_MAX = 6         # numeric fields kept per matchday
 ACTIVITY_WINDOW_DAYS = 30 # how far back the transfer history should reach
 ACTIVITY_MAX_PAGES = 6    # hard stop so a chatty league cannot run away
 UNIVERSE_MAX = 120        # extra players fetched beyond market + own squad
+
+# TRANSFER_BACKFILL=1 raises both of these for one manual run, so the
+# persistent history_transfers.csv can be seeded as far back as Kickbase's
+# activitiesFeed still goes. Normal runs use the small numbers above -
+# they only need to catch whatever is NEW since the last run (light: 30
+# min ago, full: a few hours ago), the persistent CSV carries the rest.
+TRANSFER_BACKFILL_WINDOW_DAYS = 365
+TRANSFER_BACKFILL_MAX_PAGES = 250   # 250*200 = 50000 events, still a hard stop
+
+TRANSFER_FIELDS = [
+    "event_id", "at", "kind", "player", "player_id", "team", "buyer",
+    "seller", "price", "market_value_at_transfer", "overpay", "overpay_pct",
+    "mv_source",
+]
 
 
 def _build_retry():
@@ -445,7 +461,8 @@ def index_by_id(payload):
     }
 
 
-def collect(league_entry, me_user, state=None, mode="full", prev=None):
+def collect(league_entry, me_user, state=None, mode="full", prev=None,
+           backfill_transfers=False):
     lid = league_entry["i"]
     cpi = league_entry.get("cpi", "1")
     now = datetime.now(timezone.utc)
@@ -559,10 +576,16 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
     # rival become visible, then separate the streams.
     # One page covered barely two days, which left the bidding profiles
     # resting on a handful of events. Page back until the window is covered.
+    # TRANSFER_BACKFILL=1 (full run only, see main()) widens both limits for
+    # one manual pull, to seed history_transfers.csv as far back as
+    # Kickbase's feed still goes. A light run always stays at one page
+    # regardless, it only has to catch what changed in the last 30 minutes.
+    window_days = TRANSFER_BACKFILL_WINDOW_DAYS if backfill_transfers else ACTIVITY_WINDOW_DAYS
+    max_pages = TRANSFER_BACKFILL_MAX_PAGES if backfill_transfers else ACTIVITY_MAX_PAGES
     items = []
     seen_ids = set()
-    cutoff = now - timedelta(days=ACTIVITY_WINDOW_DAYS)
-    for page in range(1 if light else ACTIVITY_MAX_PAGES):
+    cutoff = now - timedelta(days=window_days)
+    for page in range(1 if light else max_pages):
         chunk = try_get(
             f"/leagues/{lid}/activitiesFeed?start={page * 200}&max=200",
             f"activity feed p{page}",
@@ -584,7 +607,7 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
             except Exception:
                 pass
     league["activity_pages_fetched"] = len(items) // 200 + 1
-    league["activity_window_days"] = ACTIVITY_WINDOW_DAYS
+    league["activity_window_days"] = window_days
     if items:
 
         transfers, mv_moves, other = [], [], []
@@ -615,6 +638,7 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
                 else:
                     kind = "verkauf_an_kickbase"
                 transfers.append({
+                    "event_id": entry.get("i"),
                     "at": entry.get("dt"),
                     "kind": kind,
                     "player": player,
@@ -636,6 +660,11 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None):
                 other.append({"at": entry.get("dt"), "type": etype, "data": clean})
 
         league["activity_transfers"] = transfers[:80]
+        # Uncapped, kept only long enough for main() to build/merge
+        # history_transfers.csv from it, then popped back out before
+        # league.json is written - the published file stays at 80 entries,
+        # the persistent CSV gets everything this run actually saw.
+        league["_transfers_full"] = transfers
         league["activity_market_moves"] = mv_moves[:30]
         league["activity_other"] = other[:15]
 
@@ -1066,6 +1095,44 @@ def load_prev(name, repo, repo_token, gist_id, gist_token):
     return {}, "keine"
 
 
+def get_repo_text(repo, token, path):
+    """Like get_repo_file, but for a plain-text file (history_transfers.csv
+    is CSV, not JSON, so the '{' sniff in get_repo_file would always miss).
+    Returns "" (not None) when nothing exists yet, so callers can treat a
+    brand-new archive the same as an empty one."""
+    if not (repo and token):
+        return ""
+    try:
+        r = github.get(
+            f"https://api.github.com/repos/{repo}/contents/{path}",
+            headers={"Authorization": f"Bearer {token}",
+                     "Accept": "application/vnd.github.raw"},
+            timeout=TIMEOUT,
+        )
+        if r.status_code == 200:
+            return r.text
+        if r.status_code == 404:
+            return ""
+        print(f"  Repo-Lesen {path}: status {r.status_code}, "
+              "versuche raw.githubusercontent.com")
+    except Exception as e:
+        print(f"  Repo-Lesen {path} fehlgeschlagen: {e}, "
+              "versuche raw.githubusercontent.com")
+
+    for branch in ("main", "master"):
+        try:
+            r = github.get(
+                f"https://raw.githubusercontent.com/{repo}/{branch}/{path}",
+                timeout=60,
+            )
+            if r.status_code == 200:
+                print(f"  {path} ueber raw/{branch} gelesen")
+                return r.text
+        except Exception as e:
+            print(f"  raw/{branch} {path} fehlgeschlagen: {e}")
+    return ""
+
+
 # --------------------------------------------------------------------------
 # output
 # --------------------------------------------------------------------------
@@ -1158,6 +1225,211 @@ def put_file(repo, token, path, content_str, attempts=3):
     return False, last_err or "unbekannter Fehler"
 
 
+# --------------------------------------------------------------------------
+# transfer archive (history_transfers.csv)
+# --------------------------------------------------------------------------
+#
+# activity_transfers in league.json is deliberately small (80 events, see
+# above) and gets recomputed fresh every run, so it is a snapshot of "what's
+# recent", never a season ledger - an older transfer just drops off once 80
+# newer events (of ANY type, market-value ticks included) have happened.
+# This builds the ledger Kai actually asked for: every transfer this run
+# has ever seen, appended once and kept forever, with the market value at
+# the time of the transfer where that is still knowable, so overpay can be
+# computed instead of guessed.
+
+def parse_transfer_csv(text):
+    if not text or not text.strip():
+        return []
+    return list(csv.DictReader(io.StringIO(text)))
+
+
+def render_transfer_csv(rows):
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=TRANSFER_FIELDS, lineterminator="\n")
+    w.writeheader()
+    for r in rows:
+        w.writerow({k: r.get(k, "") for k in TRANSFER_FIELDS})
+    return buf.getvalue()
+
+
+def _mv_history_index(*player_lists):
+    """player_id -> {"from": date, "values": [...]} for every player this
+    run actually fetched a market-value trend for (squad, market, pool).
+    Whichever list saw the player most recently wins if more than one has
+    an entry - they should agree anyway, mv_history comes from the same
+    endpoint everywhere."""
+    idx = {}
+    for players in player_lists:
+        for p in players or []:
+            pid = str(p.get("i") or "")
+            hist = p.get("mv_history")
+            if pid and isinstance(hist, dict) and hist.get("values"):
+                idx[pid] = hist
+    return idx
+
+
+def _mv_at_date(hist, day):
+    """Exact market value on a calendar date, from a player's own rolling
+    mv_history (index 0 = hist['from'], one point per day, last = today).
+    None if that date falls outside the window this run happened to have.
+
+    hist['from'] looks like a date field but isn't one: compact_mv_history()
+    takes it straight from Kickbase's "dt", and that value turns out to be a
+    plain integer, not a timestamp string - cross-checked against a live
+    pull, where "from" + 20 landed exactly on today's Unix epoch-day count
+    (days since 1970-01-01). No other code reads mv_history['from'], so
+    fixing the interpretation here is safe; the isoformat branch stays as a
+    fallback in case Kickbase ever does start sending a real date string."""
+    from_raw = hist.get("from")
+    values = hist.get("values") or []
+    if from_raw is None or not values:
+        return None
+    from_date = None
+    if isinstance(from_raw, (int, float)):
+        try:
+            from_date = date(1970, 1, 1) + timedelta(days=int(from_raw))
+        except (OverflowError, OSError, ValueError):
+            return None
+    else:
+        try:
+            from_date = datetime.fromisoformat(str(from_raw).replace("Z", "+00:00")).date()
+        except Exception:
+            return None
+    offset = (day - from_date).days
+    if 0 <= offset < len(values) and isinstance(values[offset], (int, float)):
+        return values[offset]
+    return None
+
+
+def _mv_from_history_players(hist_players_rows, pid, day):
+    """Fallback for transfers older than the 21-day mv_history window: the
+    nearest archived Spieltag on or before the transfer date, from
+    data/history_players.csv (weekly resolution, so this is an
+    approximation, never sold as exact - see mv_source in the output)."""
+    best = None
+    for r in hist_players_rows:
+        if str(r.get("player_id")) != pid:
+            continue
+        at = r.get("archived_at")
+        mv = r.get("market_value")
+        if not at or mv in (None, ""):
+            continue
+        try:
+            r_date = datetime.fromisoformat(str(at).replace("Z", "+00:00")).date()
+            r_mv = float(mv)
+        except (ValueError, TypeError):
+            continue
+        if r_date > day:
+            continue
+        if best is None or r_date > best[0]:
+            best = (r_date, r_mv)
+    return best[1] if best else None
+
+
+def build_transfer_rows(transfers, mv_index, hist_players_rows):
+    """Raw transfer events -> archive rows with market value at the time of
+    the transfer and overpay, wherever that value is still reconstructable.
+    Never guesses: a transfer with no recoverable market value keeps
+    market_value_at_transfer/overpay/overpay_pct empty and mv_source is
+    "unbekannt" instead of a made-up number."""
+    rows = []
+    for t in transfers:
+        pid = str(t.get("player_id") or "")
+        price = t.get("price")
+        at_raw = t.get("at")
+        day = None
+        if at_raw:
+            try:
+                day = datetime.fromisoformat(str(at_raw).replace("Z", "+00:00")).date()
+            except Exception:
+                day = None
+
+        mv, source = None, "unbekannt"
+        if pid and day:
+            hist = mv_index.get(pid)
+            if hist:
+                exact = _mv_at_date(hist, day)
+                if exact is not None:
+                    mv, source = exact, "mv_history_exakt"
+            if mv is None:
+                approx = _mv_from_history_players(hist_players_rows, pid, day)
+                if approx is not None:
+                    mv, source = approx, "history_players_naeherung"
+
+        overpay = overpay_pct = ""
+        if isinstance(mv, (int, float)) and mv and isinstance(price, (int, float)):
+            overpay = round(price - mv)
+            overpay_pct = round((price / mv - 1) * 100, 1)
+
+        rows.append({
+            "event_id": t.get("event_id") or "",
+            "at": at_raw or "",
+            "kind": t.get("kind") or "",
+            "player": t.get("player") or "",
+            "player_id": pid,
+            "team": t.get("team") or "",
+            "buyer": t.get("buyer") or "",
+            "seller": t.get("seller") or "",
+            "price": price if price is not None else "",
+            "market_value_at_transfer": int(mv) if isinstance(mv, (int, float)) else "",
+            "overpay": overpay,
+            "overpay_pct": overpay_pct,
+            "mv_source": source,
+        })
+    return rows
+
+
+def merge_transfer_archive(repo, token, gist_id, gist_token, transfers,
+                           mv_index, hist_players_rows):
+    """Reads the existing history_transfers.csv (repo first, gist second -
+    same precedence as every other 'previous run' read here), adds every
+    transfer this run saw that is not in it yet (deduped by event_id, or by
+    a composite key on the rare event without one), and returns the merged
+    CSV text plus how many rows were actually new."""
+    existing_text = get_repo_text(repo, token, "data/history_transfers.csv")
+    if not existing_text.strip() and gist_id and gist_token:
+        # get_gist_file only returns parsed JSON dicts, so a CSV gist file
+        # needs its own fetch here instead of reusing that helper.
+        try:
+            r = github.get(
+                f"https://api.github.com/gists/{gist_id}",
+                headers={"Authorization": f"Bearer {gist_token}",
+                         "Accept": "application/vnd.github+json"},
+                timeout=TIMEOUT,
+            )
+            if r.status_code == 200:
+                entry = (r.json().get("files") or {}).get("history_transfers.csv") or {}
+                existing_text = entry.get("content") or ""
+        except Exception as e:
+            print(f"  Gist-Lesen history_transfers.csv fehlgeschlagen: {e}")
+
+    existing_rows = parse_transfer_csv(existing_text)
+    known_ids = {r.get("event_id") for r in existing_rows if r.get("event_id")}
+    known_composite = {
+        (r.get("at"), r.get("player_id"), r.get("buyer"), r.get("seller"), r.get("price"))
+        for r in existing_rows
+    }
+
+    new_transfers = []
+    for t in transfers:
+        eid = t.get("event_id")
+        if eid:
+            if eid in known_ids:
+                continue
+        else:
+            key = (t.get("at"), str(t.get("player_id") or ""), t.get("buyer"),
+                  t.get("seller"), t.get("price"))
+            if key in known_composite:
+                continue
+        new_transfers.append(t)
+
+    new_rows = build_transfer_rows(new_transfers, mv_index, hist_players_rows)
+    all_rows = existing_rows + new_rows
+    all_rows.sort(key=lambda r: r.get("at") or "")
+    return render_transfer_csv(all_rows), len(new_rows), len(all_rows)
+
+
 def main():
     started_at = time.time()
     email = os.environ["KICKBASE_EMAIL"]
@@ -1171,6 +1443,16 @@ def main():
     mode = (os.environ.get("DUMP_MODE") or "full").strip().lower()
     if mode not in ("full", "light"):
         mode = "full"
+
+    # One-time (or occasional) deep pull for history_transfers.csv. Only
+    # makes sense on a full run - a light run always caps at one page
+    # regardless, see collect(). Every normal run still merges whatever
+    # transfers it saw into the same CSV, this flag just widens the net.
+    transfer_backfill = os.environ.get("TRANSFER_BACKFILL") == "1"
+    if transfer_backfill and mode != "full":
+        print("TRANSFER_BACKFILL ignoriert: nur im Volllauf (DUMP_MODE=full) "
+              "sinnvoll, ein Schnelllauf holt sowieso nur eine Seite.")
+        transfer_backfill = False
 
     if not (data_repo and data_token) and not (gist_id and gist_token):
         sys.exit("Kein Ziel konfiguriert: weder DATA_REPO/DATA_TOKEN noch "
@@ -1216,8 +1498,10 @@ def main():
     league_entry = find_league(league_name)
 
     league, market, squad, rivals, players_file, new_state = collect(
-        league_entry, me_user, prior_state, mode=mode, prev=prev
+        league_entry, me_user, prior_state, mode=mode, prev=prev,
+        backfill_transfers=transfer_backfill,
     )
+    transfers_full = league.pop("_transfers_full", [])
     league["dump_mode"] = mode
 
     failed = [e for e in _probe_log if not e.get("ok")]
@@ -1397,6 +1681,43 @@ def main():
                   "das Briefing liest sonst veraltete Daten!")
     else:
         print("  Repo (oeffentlich): uebersprungen (DATA_REPO/DATA_TOKEN fehlen)")
+
+    # ---- transfer archive: append-only, never overwrites, see the section
+    # comment above merge_transfer_archive() for why this exists at all. ----
+    print("\n=== TRANSFER-ARCHIV ===")
+    transfer_ok = True
+    if transfers_full:
+        hist_text = get_repo_text(data_repo, data_token, "data/history_players.csv")
+        hist_players_rows = list(csv.DictReader(io.StringIO(hist_text))) if hist_text.strip() else []
+        mv_index = _mv_history_index(
+            squad.get("players"), market.get("players"), players_file.get("players"),
+        )
+        csv_text, n_new, n_total = merge_transfer_archive(
+            data_repo, data_token, gist_id, gist_token, transfers_full,
+            mv_index, hist_players_rows,
+        )
+        print(f"  {len(transfers_full)} Transfers diesen Lauf gesehen, "
+              f"{n_new} davon neu, Archiv jetzt {n_total} Zeilen "
+              f"({len(csv_text)} Zeichen)")
+        if n_new:
+            gist_t_ok = True
+            if gist_id and gist_token:
+                gist_t_ok, err = push_gist(gist_id, gist_token,
+                                           {"history_transfers.csv": csv_text})
+                print("  Gist (privat):      OK" if gist_t_ok
+                      else f"  Gist (privat):      FAIL {err}")
+            repo_t_ok = True
+            if data_repo and data_token:
+                repo_t_ok, err = put_file(data_repo, data_token,
+                                          "data/history_transfers.csv", csv_text)
+                print(f"    {'OK  ' if repo_t_ok else 'FAIL'} "
+                      f"data/history_transfers.csv" + (f" - {err}" if err else ""))
+            transfer_ok = gist_t_ok or repo_t_ok
+        else:
+            print("  Nichts Neues, Archiv nicht neu geschrieben.")
+    else:
+        print("  Keine Transfer-Events diesen Lauf (leerer Feed-Abschnitt), "
+              "Archiv unveraendert.")
 
     print(f"\nLaufzeit: {round(time.time() - started_at)}s")
 
