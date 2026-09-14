@@ -3,17 +3,37 @@ name: Kickbase Wochenarchiv (montags)
 on:
   schedule:
     # Ziel ist Montag 23:15 Ortszeit, rund 40 Minuten nach dem naechtlichen
-    # Volllauf. GitHub kennt nur UTC, deshalb beide Zeitzonenvarianten. Das
-    # Skript prueft selbst mit Europe/Berlin, ob es Montag 23 Uhr ist, und
-    # beendet sich sonst ohne etwas zu tun.
+    # Volllauf - das ist der ENDGUELTIGE Lauf (final="ja"). GitHub kennt nur
+    # UTC, deshalb beide Zeitzonenvarianten. Das Skript prueft selbst mit
+    # Europe/Berlin, ob es Montag 23 Uhr ist, und beendet sich sonst ohne
+    # etwas zu tun.
     - cron: "15 21 * * 1"   # 23:15 MESZ
     - cron: "15 22 * * 1"   # 23:15 MEZ
+    # Zusaetzlich VORLAEUFIGE Laeufe uebers Wochenende (PROVISIONAL=1, siehe
+    # unten), weil die meisten Spieltage Samstag/Sonntag abgepfiffen sind.
+    # Schreiben nur etwas, wenn sich seit dem letzten ENDGUELTIGEN Stand
+    # wirklich eine Punktzahl veraendert hat - lange vor dem Wochenende oder
+    # mitten in der Woche tun sie schlicht nichts, kosten dann auch keinen
+    # Kickbase-Login. Faellt ein Spieltag mal auf Freitag/Montag statt
+    # Samstag/Sonntag, verpassen diese Fenster ihn, das holt der Montag-Lauf
+    # dann als ersten (und gleich endgueltigen) Stand nach - keine Regression
+    # gegenueber vorher, nur noch kein Vorab-Stand fuer diesen einen Fall.
+    - cron: "45 18 * * 6"   # Sa 20:45 MESZ
+    - cron: "45 19 * * 6"   # Sa 20:45 MEZ
+    - cron: "45 17 * * 0"   # So 19:45 MESZ
+    - cron: "45 18 * * 0"   # So 19:45 MEZ
+    - cron: "0 20 * * 0"    # So 22:00 MESZ
+    - cron: "0 21 * * 0"    # So 22:00 MEZ
   workflow_dispatch:
     inputs:
       force:
         description: "Zeitfenster ignorieren (fuer manuelle Laeufe)"
         type: boolean
         default: true
+      provisional:
+        description: "Vorlaeufiger Lauf (final=\"vorlaeufig\") statt des endgueltigen Montagslaufs, zum manuellen Testen"
+        type: boolean
+        default: false
       dry_run:
         description: "Nur anzeigen, nichts schreiben"
         type: boolean
@@ -59,6 +79,7 @@ jobs:
           KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
           KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
           ARCHIVE_FORCE: ${{ inputs.force && '1' || '' }}
+          PROVISIONAL: ${{ (inputs.provisional && '1') || (github.event_name == 'schedule' && !contains(fromJSON('["15 21 * * 1","15 22 * * 1"]'), github.event.schedule) && '1') || '' }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
           TEST_SKIP_CHANGE_CHECK: ${{ inputs.test_pool_fetch && '1' || '' }}
           BACKFILL_ALL: ${{ inputs.backfill_all && '1' || '' }}
