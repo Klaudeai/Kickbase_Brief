@@ -138,7 +138,7 @@ PLAYER_FIELDS = [
     "nr", "archived_at", "player_id", "player", "position", "team",
     "market_value", "season_points", "matchday_points", "avg_matchday_points",
     "matchday_points_per_mio", "season_seconds", "matchday_seconds",
-    "prob", "status", "acquired", "purchase_price", "final",
+    "prob", "status", "acquired", "purchase_price", "owner", "final",
 ]
 LEAGUE_FIELDS = [
     "nr", "archived_at", "rank", "manager", "season_points",
@@ -934,6 +934,16 @@ def main():
     pool_ids_needed = [str(p.get("i")) for p in pool
                        if p.get("i") and str(p.get("i")) not in squad_by_id]
 
+    # Besitzer je Spieler: fuer den eigenen Kader trivial Kai selbst, fuer
+    # den Rest des Pools steht "owner_name" schon in players.json, dort
+    # zusammengetragen aus Marktlistings, den vollstaendigen Rivalenkadern
+    # (rivals.json) und dem eigenen Kader - siehe kickbase_dump.py. Das ist
+    # der Stand vom letzten Volllauf, nicht taggenau, reicht aber fuer "wem
+    # gehoerte der Spieler an diesem Spieltag" locker aus. Fehlt der Wert,
+    # gehoert der Spieler niemandem (Kickbase-eigen, aktuell nicht verliehen).
+    my_manager_name = ((league.get("my_identity") or {}).get("manager_name")
+                       or "ich")
+
     lid = str((league.get("league") or {}).get("i") or "")
     if pool_ids_needed and lid and kb_email and kb_password:
         print(f"Logge bei Kickbase ein, um Saisonpunkte fuer "
@@ -996,6 +1006,7 @@ def main():
             "acquired": (sq or {}).get("acquired", ""),
             "purchase_price": int(sq["purchase_price"])
             if sq and num(sq.get("purchase_price")) is not None else "",
+            "owner": my_manager_name if is_squad else (base.get("owner_name") or ""),
             "final": PROVISIONAL_MARK if provisional else FINAL_MARK,
         }
 
