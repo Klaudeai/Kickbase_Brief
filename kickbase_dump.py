@@ -82,6 +82,22 @@ TRANSFER_FIELDS = [
     "mv_source",
 ]
 
+# history_my_bids.csv: jedes eigene Gebot, auch die verlorenen, damit sich
+# das Bietverhalten kalibrieren laesst (siehe merge_my_bids_archive). Ein
+# Gebot ist so lange "dieselbe Zeile", wie player_id+expires_at gleich
+# bleiben - ein hoeheres Nachgebot auf dieselbe Auktion aktualisiert die
+# Zeile, statt eine zweite anzulegen. BID_RESOLVE_MAX_DAYS begrenzt, wie
+# lange nach Ablauf noch nach dem Ausgang gesucht wird, damit ein Spieler,
+# der Wochen spaeter nochmal den Besitzer wechselt, nicht faelschlich als
+# Ausgang dieses laengst vergangenen Gebots gilt.
+MY_BID_FIELDS = [
+    "player_id", "player", "team", "position", "bid_amount",
+    "market_value_at_bid", "bid_vs_mv_pct", "competing_offers", "expires_at",
+    "first_seen", "last_seen_open", "status", "resolved_at",
+    "resolved_price", "resolved_buyer", "resolved_note",
+]
+BID_RESOLVE_MAX_DAYS = 14
+
 
 def _build_retry():
     """Retry policy that survives Kickbase rate limits and GitHub hiccups.
@@ -1380,17 +1396,14 @@ def build_transfer_rows(transfers, mv_index, hist_players_rows):
     return rows
 
 
-def merge_transfer_archive(repo, token, gist_id, gist_token, transfers,
-                           mv_index, hist_players_rows):
-    """Reads the existing history_transfers.csv (repo first, gist second -
-    same precedence as every other 'previous run' read here), adds every
-    transfer this run saw that is not in it yet (deduped by event_id, or by
-    a composite key on the rare event without one), and returns the merged
-    CSV text plus how many rows were actually new."""
-    existing_text = get_repo_text(repo, token, "data/history_transfers.csv")
-    if not existing_text.strip() and gist_id and gist_token:
-        # get_gist_file only returns parsed JSON dicts, so a CSV gist file
-        # needs its own fetch here instead of reusing that helper.
+def get_text_with_gist_fallback(repo, token, gist_id, gist_token,
+                                repo_path, gist_filename):
+    """Plain-text 'previous run' read: repo first (get_repo_text), gist
+    second - same precedence load_prev() uses for JSON files, just for a
+    CSV gist file, which get_gist_file() cannot handle (it only parses
+    JSON). Also unwraps a truncated gist blob, like get_gist_file() does."""
+    text = get_repo_text(repo, token, repo_path)
+    if not text.strip() and gist_id and gist_token:
         try:
             r = github.get(
                 f"https://api.github.com/gists/{gist_id}",
@@ -1399,10 +1412,29 @@ def merge_transfer_archive(repo, token, gist_id, gist_token, transfers,
                 timeout=TIMEOUT,
             )
             if r.status_code == 200:
-                entry = (r.json().get("files") or {}).get("history_transfers.csv") or {}
-                existing_text = entry.get("content") or ""
+                entry = (r.json().get("files") or {}).get(gist_filename) or {}
+                text = entry.get("content") or ""
+                if entry.get("truncated") and entry.get("raw_url"):
+                    raw = github.get(entry["raw_url"], timeout=60)
+                    text = raw.text if raw.status_code == 200 else text
         except Exception as e:
-            print(f"  Gist-Lesen history_transfers.csv fehlgeschlagen: {e}")
+            print(f"  Gist-Lesen {gist_filename} fehlgeschlagen: {e}")
+    return text
+
+
+def merge_transfer_archive(repo, token, gist_id, gist_token, transfers,
+                           mv_index, hist_players_rows):
+    """Reads the existing history_transfers.csv (repo first, gist second -
+    same precedence as every other 'previous run' read here), adds every
+    transfer this run saw that is not in it yet (deduped by event_id, or by
+    a composite key on the rare event without one), and returns the merged
+    CSV text, how many rows were actually new, the new total, and the full
+    merged row list (so callers like the bid archive below do not have to
+    reparse the CSV they just got)."""
+    existing_text = get_text_with_gist_fallback(
+        repo, token, gist_id, gist_token,
+        "data/history_transfers.csv", "history_transfers.csv",
+    )
 
     existing_rows = parse_transfer_csv(existing_text)
     known_ids = {r.get("event_id") for r in existing_rows if r.get("event_id")}
@@ -1427,7 +1459,154 @@ def merge_transfer_archive(repo, token, gist_id, gist_token, transfers,
     new_rows = build_transfer_rows(new_transfers, mv_index, hist_players_rows)
     all_rows = existing_rows + new_rows
     all_rows.sort(key=lambda r: r.get("at") or "")
-    return render_transfer_csv(all_rows), len(new_rows), len(all_rows)
+    return render_transfer_csv(all_rows), len(new_rows), len(all_rows), all_rows
+
+
+# --------------------------------------------------------------------------
+# bid archive (history_my_bids.csv)
+# --------------------------------------------------------------------------
+#
+# my_open_bids in league.json is a live snapshot: it only shows bids that
+# are STILL open right now. Once a listing resolves (won, lost to another
+# manager, or withdrawn) it simply disappears from there, with no record of
+# what happened - exactly the information Kai wants, to see how his bids
+# need to change to actually win. This builds that record: every bid ever
+# seen, upserted while it stays open (a re-bid on the same listing updates
+# the same row, keyed by player_id+expires_at, instead of adding a second
+# one), and resolved once it drops out of my_open_bids - "gewonnen" if the
+# player is now in the squad with a matching purchase, "verloren" if
+# history_transfers.csv shows someone else bought it after the bid expired,
+# "unklar" if neither is found (checked again on later runs, in case the
+# transfer archive simply had not caught up yet - see BID_RESOLVE_MAX_DAYS
+# for the cutoff after which that stops being retried).
+
+def parse_my_bids_csv(text):
+    if not text or not text.strip():
+        return []
+    return list(csv.DictReader(io.StringIO(text)))
+
+
+def render_my_bids_csv(rows):
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=MY_BID_FIELDS, lineterminator="\n")
+    w.writeheader()
+    for r in rows:
+        w.writerow({k: r.get(k, "") for k in MY_BID_FIELDS})
+    return buf.getvalue()
+
+
+def _parse_ts(s):
+    """ISO timestamp -> aware datetime, or None. Tolerates both the 'Z'
+    suffix Kickbase's own feed uses and the '+00:00' suffix Python's own
+    isoformat() writes for expires_at - a plain string compare between the
+    two would get the ordering wrong for otherwise-identical instants."""
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+    except Exception:
+        return None
+
+
+def _resolve_bid(row, squad_players, transfer_rows, now_iso):
+    """A bid that fell out of my_open_bids - figure out what happened to
+    it, without ever guessing. Mutates and returns row; row['status'] stays
+    'offen'/'unklar' (tried again next run) until a real answer is found,
+    or BID_RESOLVE_MAX_DAYS have passed since expiry."""
+    pid = str(row.get("player_id") or "")
+
+    for p in squad_players:
+        if str(p.get("i")) == pid and p.get("acquired") == "gekauft":
+            price = p.get("purchase_price")
+            if price is not None:
+                row["status"] = "gewonnen"
+                row["resolved_at"] = p.get("purchased_at") or now_iso
+                row["resolved_price"] = price
+                row["resolved_buyer"] = "ich"
+                row["resolved_note"] = "eigener Kauf in squad.json gefunden"
+                return row
+
+    expires = _parse_ts(row.get("expires_at"))
+    if expires:
+        cutoff = expires + timedelta(days=BID_RESOLVE_MAX_DAYS)
+        for t in transfer_rows:
+            if str(t.get("player_id")) != pid or t.get("kind") != "kauf":
+                continue
+            at = _parse_ts(t.get("at"))
+            if at and expires <= at <= cutoff:
+                row["status"] = "verloren"
+                row["resolved_at"] = t.get("at") or ""
+                row["resolved_price"] = t.get("price") or ""
+                row["resolved_buyer"] = t.get("buyer") or "unbekannt"
+                row["resolved_note"] = ("Kauf durch anderen Manager im "
+                                        "Transfer-Archiv gefunden")
+                return row
+        if datetime.now(timezone.utc) > cutoff:
+            row["status"] = "unklar"
+            row["resolved_note"] = (
+                f"seit {BID_RESOLVE_MAX_DAYS} Tagen kein passender Transfer "
+                "gefunden, Suche aufgegeben (evtl. zurueckgezogenes Listing)"
+            )
+            return row
+
+    row["status"] = "unklar"
+    row["resolved_note"] = "Gebot nicht mehr offen, noch kein passender Transfer gefunden"
+    return row
+
+
+def merge_my_bids_archive(repo, token, gist_id, gist_token, open_bids,
+                          squad_players, transfer_rows):
+    """Upserts every currently open bid and tries to resolve any bid that
+    is no longer open and still unresolved. Returns the merged CSV text,
+    how many rows were new/updated/newly resolved, and the new total."""
+    existing_text = get_text_with_gist_fallback(
+        repo, token, gist_id, gist_token,
+        "data/history_my_bids.csv", "history_my_bids.csv",
+    )
+    by_key = {(r.get("player_id"), r.get("expires_at")): r
+             for r in parse_my_bids_csv(existing_text)}
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    changed = 0
+
+    open_keys = set()
+    for b in open_bids:
+        pid = str(b.get("player_id") or "")
+        expires = b.get("expires_at") or ""
+        key = (pid, expires)
+        open_keys.add(key)
+        row = by_key.get(key)
+        if row is None:
+            row = {"player_id": pid, "first_seen": now_iso}
+            by_key[key] = row
+            changed += 1
+        elif (str(row.get("bid_amount") or "") != str(b.get("my_bid") or "")
+              or row.get("status") != "offen"):
+            changed += 1
+        row.update({
+            "player": b.get("player") or "",
+            "team": b.get("team") or "",
+            "position": b.get("position") or "",
+            "bid_amount": b.get("my_bid") if b.get("my_bid") is not None else "",
+            "market_value_at_bid": b.get("market_value") if b.get("market_value") is not None else "",
+            "bid_vs_mv_pct": b.get("bid_vs_mv_pct") if b.get("bid_vs_mv_pct") is not None else "",
+            "competing_offers": b.get("competing_offers") if b.get("competing_offers") is not None else "",
+            "expires_at": expires,
+            "last_seen_open": now_iso,
+            "status": "offen",
+            "resolved_at": "", "resolved_price": "", "resolved_buyer": "",
+            "resolved_note": "",
+        })
+
+    for key, row in by_key.items():
+        if key in open_keys or row.get("status") not in ("offen", "unklar"):
+            continue
+        before = row.get("status")
+        _resolve_bid(row, squad_players, transfer_rows, now_iso)
+        if row.get("status") != before:
+            changed += 1
+
+    all_rows = sorted(by_key.values(), key=lambda r: r.get("first_seen") or "")
+    return render_my_bids_csv(all_rows), changed, len(all_rows)
 
 
 def main():
@@ -1692,7 +1871,7 @@ def main():
         mv_index = _mv_history_index(
             squad.get("players"), market.get("players"), players_file.get("players"),
         )
-        csv_text, n_new, n_total = merge_transfer_archive(
+        csv_text, n_new, n_total, transfer_rows = merge_transfer_archive(
             data_repo, data_token, gist_id, gist_token, transfers_full,
             mv_index, hist_players_rows,
         )
@@ -1718,6 +1897,45 @@ def main():
     else:
         print("  Keine Transfer-Events diesen Lauf (leerer Feed-Abschnitt), "
               "Archiv unveraendert.")
+        # Auch ohne neue Transfers diesen Lauf wird das bestehende Archiv
+        # gebraucht, um Gebote gleich unten aufzuloesen (ein Verlust von vor
+        # zwei Laeufen taucht ja erst jetzt als Transfer auf, nicht in
+        # transfers_full dieses Laufs).
+        transfer_rows = parse_transfer_csv(get_text_with_gist_fallback(
+            data_repo, data_token, gist_id, gist_token,
+            "data/history_transfers.csv", "history_transfers.csv",
+        ))
+
+    # ---- bid archive: every own bid, resolved once it leaves my_open_bids -
+    # see the section comment above parse_my_bids_csv() for why. Runs every
+    # time, light or full, since my_open_bids is cheap (comes straight out
+    # of market_players, already fetched either way). ----
+    print("\n=== GEBOTS-ARCHIV ===")
+    open_bids = league.get("my_open_bids") or []
+    bids_csv, n_bid_changed, n_bid_total = merge_my_bids_archive(
+        data_repo, data_token, gist_id, gist_token, open_bids,
+        squad.get("players") or [], transfer_rows,
+    )
+    print(f"  {len(open_bids)} offene Gebote gerade, {n_bid_changed} Zeilen "
+          f"neu/aktualisiert/aufgeloest, Archiv jetzt {n_bid_total} Zeilen "
+          f"({len(bids_csv)} Zeichen)")
+    bids_ok = True
+    if n_bid_changed:
+        gist_b_ok = True
+        if gist_id and gist_token:
+            gist_b_ok, err = push_gist(gist_id, gist_token,
+                                       {"history_my_bids.csv": bids_csv})
+            print("  Gist (privat):      OK" if gist_b_ok
+                  else f"  Gist (privat):      FAIL {err}")
+        repo_b_ok = True
+        if data_repo and data_token:
+            repo_b_ok, err = put_file(data_repo, data_token,
+                                      "data/history_my_bids.csv", bids_csv)
+            print(f"    {'OK  ' if repo_b_ok else 'FAIL'} "
+                  f"data/history_my_bids.csv" + (f" - {err}" if err else ""))
+        bids_ok = gist_b_ok or repo_b_ok
+    else:
+        print("  Nichts Neues, Archiv nicht neu geschrieben.")
 
     print(f"\nLaufzeit: {round(time.time() - started_at)}s")
 
