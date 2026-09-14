@@ -459,7 +459,7 @@ def carry_over(prev_players, rec):
     old = prev_players.get(str(rec.get("i")))
     if not old:
         return rec
-    for key in ("mv_history", "recent_form", "ap", "p", "points_recent_avg",
+    for key in ("mv_history", "recent_form", "ap", "p", "sec", "points_recent_avg",
                 "minutes_last_matchdays", "appearances_last_matchdays",
                 "matchdays_counted", "no_recent_appearances",
                 "purchase_price", "purchased_at", "acquired",
