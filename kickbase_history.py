@@ -42,10 +42,30 @@ Erzeugt:
                              BACKFILL_ALL fuer Spieltag 1+2.
   data/history_league.csv   eine Zeile je Manager und Spieltag
 
+Vorlaeufig vs. final: der normale Lauf (Montag 23:15) schreibt eine
+ENDGUELTIGE Zeile je Spieltag (Spalte "final" = "ja"). Zusaetzlich gibt es
+PROVISIONAL-Laeufe direkt nach dem mutmasslichen Abpfiff eines Spieltags
+(mehrere Zeitfenster uebers Wochenende, siehe kickbase-archiv.yml), die
+denselben Spieltag mit "final" = "vorlaeufig" schreiben, sobald sich die
+Kaderpunkte gegenueber dem letzten ENDGUELTIGEN Stand veraendert haben -
+noch nicht Kickbases endgueltig abgerechnete Zahlen, aber schon nutzbar,
+statt bis Montagabend zu warten. Ein weiterer PROVISIONAL-Lauf (z.B. wenn
+am selben Spieltag spaeter noch ein Spiel folgt) ERSETZT die vorlaeufige
+Zeile, statt eine zweite anzuhaengen. Der Montag-Lauf ersetzt sie am Ende
+durch die endgueltige Version. Eine fehlende oder leere "final"-Zelle (alle
+Zeilen von vor dieser Erweiterung) zaehlt als endgueltig.
+
 Secrets: DATA_REPO, DATA_TOKEN
           KICKBASE_EMAIL, KICKBASE_PASSWORD (fuer die Pool-Punkte; fehlen
           sie, wird trotzdem archiviert, nur ohne Pool-Punkte)
 Optional: ARCHIVE_FORCE=1  (Zeitfenster ignorieren, fuer manuelle Laeufe)
+          PROVISIONAL=1    (vorlaeufiger Lauf statt des endgueltigen
+                             Montagslaufs, siehe oben. Nutzt ein breiteres
+                             Zeitfenster (Fr 18 Uhr bis Di 4 Uhr), tut aber
+                             trotzdem nichts, wenn sich noch keine
+                             Punktzahl veraendert hat - siehe
+                             skip_change_check unten, der Mechanismus ist
+                             derselbe.)
           DRY_RUN=1        (nichts schreiben, nur zeigen)
           TEST_SKIP_CHANGE_CHECK=1  (Testlauf: Login+Pool-Abfrage wirklich
                              ausfuehren, auch ohne neuen Spieltag - nur
@@ -118,12 +138,31 @@ PLAYER_FIELDS = [
     "nr", "archived_at", "player_id", "player", "position", "team",
     "market_value", "season_points", "matchday_points", "avg_matchday_points",
     "matchday_points_per_mio", "season_seconds", "matchday_seconds",
-    "prob", "status", "acquired", "purchase_price",
+    "prob", "status", "acquired", "purchase_price", "final",
 ]
 LEAGUE_FIELDS = [
     "nr", "archived_at", "rank", "manager", "season_points",
-    "matchday_points", "team_value", "is_me", "budget",
+    "matchday_points", "team_value", "is_me", "budget", "final",
 ]
+
+# "final" ist "ja" fuer eine endgueltige Zeile (der normale Montag-23-Uhr-Lauf,
+# ebenso jede Zeile von vor dieser Erweiterung - eine fehlende oder leere
+# Zelle zaehlt bewusst als final, das haelt bestehende Archive kompatibel),
+# und "vorlaeufig" fuer eine Zeile aus einem PROVISIONAL-Lauf direkt nach
+# Abpfiff, die beim naechsten Lauf fuer denselben Spieltag noch ersetzt
+# werden kann. Siehe merge_matchday_rows() weiter unten.
+FINAL_MARK, PROVISIONAL_MARK = "ja", "vorlaeufig"
+
+
+def is_provisional(row):
+    return row.get("final") == PROVISIONAL_MARK
+
+
+def only_final(rows):
+    """Zeilen, die als Basis fuer den naechsten Spieltagsvergleich zaehlen -
+    alles ausser einer noch offenen vorlaeufigen Zeile fuer den aktuell
+    laufenden Spieltag."""
+    return [r for r in rows if not is_provisional(r)]
 
 
 # --------------------------------------------------------------------------
@@ -757,6 +796,7 @@ def main():
         skip_change_check = False
     backfill_all = os.environ.get("BACKFILL_ALL") == "1"
     fix_ph = os.environ.get("FIX_PH_ORDER") == "1"
+    provisional = os.environ.get("PROVISIONAL") == "1"
     if not (repo and token):
         sys.exit("DATA_REPO und DATA_TOKEN muessen gesetzt sein.")
 
@@ -768,13 +808,32 @@ def main():
 
     now_local = datetime.now(TZ)
     if not force and not backfill_all:
-        # Der Workflow feuert wegen der Zeitumstellung zweimal; nur die
-        # Variante, die in Deutschland auf Montag 23 Uhr faellt, arbeitet.
-        if now_local.weekday() != 0 or now_local.hour != 23:
-            print(f"Ortszeit {now_local:%A %H:%M}, ausserhalb des Fensters "
-                  f"(Montag 23 Uhr). Nichts zu tun.")
-            return
-    print(f"Ortszeit {now_local:%A, %d.%m.%Y %H:%M}")
+        if provisional:
+            # Deckt das ganze moegliche Spieltag-Fenster ab (Fr 18 Uhr bis
+            # Di 4 Uhr), weil Anstosszeiten von Spieltag zu Spieltag
+            # verschieden liegen. Die eigentliche Absicherung gegen einen
+            # zu frueh/zu oft feuernden Lauf ist die Punkte-Aenderungspruefung
+            # weiter unten: ausserhalb eines abgeschlossenen Spiels aendert
+            # sich keine einzige Punktzahl, dann wird trotzdem nichts
+            # geschrieben und kein Kickbase-Login gebraucht.
+            wd, h = now_local.weekday(), now_local.hour
+            in_window = (
+                (wd == 4 and h >= 18) or wd in (5, 6)
+                or (wd == 0 and h < 23) or (wd == 1 and h < 4)
+            )
+            if not in_window:
+                print(f"Ortszeit {now_local:%A %H:%M}, ausserhalb des "
+                      f"Spieltag-Fensters (Fr 18 Uhr bis Di 4 Uhr). Nichts zu tun.")
+                return
+        else:
+            # Der Workflow feuert wegen der Zeitumstellung zweimal; nur die
+            # Variante, die in Deutschland auf Montag 23 Uhr faellt, arbeitet.
+            if now_local.weekday() != 0 or now_local.hour != 23:
+                print(f"Ortszeit {now_local:%A %H:%M}, ausserhalb des Fensters "
+                      f"(Montag 23 Uhr). Nichts zu tun.")
+                return
+    print(f"Ortszeit {now_local:%A, %d.%m.%Y %H:%M}"
+          + (" (PROVISIONAL)" if provisional else ""))
 
     league = gh_read(repo, token, "data/league.json")
     squad = gh_read(repo, token, "data/squad.json")
@@ -804,12 +863,23 @@ def main():
 
     hist_p = parse_csv(gh_read(repo, token, "data/history_players.csv"), PLAYER_FIELDS)
     hist_l = parse_csv(gh_read(repo, token, "data/history_league.csv"), LEAGUE_FIELDS)
-    prev_nr = last_nr(hist_p)
-    prev_pts_by_id, archived_count = last_points_by_id(hist_p)
-    prev_secs_by_id = last_seconds_by_id(hist_p)
-    prev_mgr = snapshot(hist_l, last_nr(hist_l), "manager", "season_points")
-    print(f"Bisher archiviert: {prev_nr} Spieltage, "
-          f"{len(hist_p)} Spielerzeilen, {len(hist_l)} Managerzeilen")
+    # Baseline fuer den Punkte-Diff ist IMMER der letzte ENDGUELTIGE Stand,
+    # nie eine vorlaeufige Zeile - sonst wuerde ein zweiter PROVISIONAL-Lauf
+    # am selben Spieltag (weiteres Spiel gefolgt) faelschlich "kein neuer
+    # Spieltag" sagen, sobald die vorlaeufigen Zahlen zufaellig schon
+    # stimmten, und der Montag-Lauf wuerde die eigene vorlaeufige Zeile nie
+    # gegen sich selbst diffen.
+    final_p = only_final(hist_p)
+    final_l = only_final(hist_l)
+    prev_nr = last_nr(final_p)
+    prev_pts_by_id, archived_count = last_points_by_id(final_p)
+    prev_secs_by_id = last_seconds_by_id(final_p)
+    prev_mgr = snapshot(final_l, last_nr(final_l), "manager", "season_points")
+    provisional_pending = [r for r in hist_p if is_provisional(r)]
+    print(f"Bisher archiviert: {prev_nr} endgueltige Spieltage, "
+          f"{len(hist_p)} Spielerzeilen, {len(hist_l)} Managerzeilen"
+          + (f", davon {len(provisional_pending)} noch vorlaeufig fuer "
+             f"Spieltag {provisional_pending[0]['nr']}" if provisional_pending else ""))
 
     if backfill_all:
         backfill_all_matchdays(repo, token, league, squad_players, hist_p,
@@ -926,6 +996,7 @@ def main():
             "acquired": (sq or {}).get("acquired", ""),
             "purchase_price": int(sq["purchase_price"])
             if sq and num(sq.get("purchase_price")) is not None else "",
+            "final": PROVISIONAL_MARK if provisional else FINAL_MARK,
         }
 
     new_p = []
@@ -962,12 +1033,27 @@ def main():
             "team_value": int(u["tv"]) if num(u.get("tv")) is not None else "",
             "is_me": "ja" if is_me else "",
             "budget": int(budget) if (is_me and budget is not None) else "",
+            "final": PROVISIONAL_MARK if provisional else FINAL_MARK,
         })
+
+    # Upsert statt Anhaengen: eine bereits vorhandene Zeile fuer denselben
+    # Spieltag (egal ob eine fruehere vorlaeufige Fassung oder, im
+    # Ausnahmefall eines doppelten Laufs, schon eine endgueltige) wird
+    # ersetzt, nie verdoppelt. So bleibt fuer jeden Spieltag/Spieler immer
+    # genau eine Zeile stehen.
+    replaced_p = [r for r in hist_p if str(r.get("nr")) == str(nr)]
+    replaced_l = [r for r in hist_l if str(r.get("nr")) == str(nr)]
+    hist_p = [r for r in hist_p if str(r.get("nr")) != str(nr)]
+    hist_l = [r for r in hist_l if str(r.get("nr")) != str(nr)]
+    if replaced_p or replaced_l:
+        was = "vorlaeufige" if any(is_provisional(r) for r in replaced_p + replaced_l) else "endgueltige"
+        print(f"  Ersetzt eine bereits vorhandene {was} Zeile fuer Spieltag {nr} "
+              f"({len(replaced_p)} Spieler-, {len(replaced_l)} Managerzeilen).")
 
     csv_p = render_csv(PLAYER_FIELDS, hist_p + new_p)
     csv_l = render_csv(LEAGUE_FIELDS, hist_l + new_l)
 
-    print(f"\n=== SPIELTAG {nr} ===")
+    print(f"\n=== SPIELTAG {nr}{' (VORLAEUFIG)' if provisional else ' (final)'} ===")
     me = next((r for r in new_l if r["is_me"]), None)
     if me:
         print(f"  Platz {me['rank']}, {me['season_points']} Punkte gesamt, "
@@ -997,7 +1083,8 @@ def main():
     ok = True
     for path, content in (("data/history_players.csv", csv_p),
                           ("data/history_league.csv", csv_l)):
-        good, err = gh_put(repo, token, path, content, f"Archiv Spieltag {nr}")
+        good, err = gh_put(repo, token, path, content,
+                          f"Archiv Spieltag {nr}" + (" (vorlaeufig)" if provisional else ""))
         print(f"  {'OK  ' if good else 'FAIL'} {path}" + (f" - {err}" if err else ""))
         ok = ok and good
     if not ok:
