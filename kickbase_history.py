@@ -916,7 +916,19 @@ def main():
     stamp = now_local.isoformat(timespec="seconds")
 
     # ---- Punktequelle je Spieler zusammenstellen ----
-    # Kader: p direkt aus squad.json, kein Zusatzaufruf.
+    # Frueher bekam nur der Pool (448 fremde Spieler) diesen Live-Aufruf,
+    # der eigene Kader nahm p/ap/sec direkt aus squad.json, weil die Daten
+    # da ja "schon da" waren. Genau das war die Fehlerquelle fuer den
+    # sec-Bug (leerer carry_over()-Eintrag beim Light-Lauf) und fuer neu
+    # gekaufte Kaderspieler, die noch nie einen Volllauf gesehen haben: bei
+    # denen steht in squad.json schlicht nichts drin. Der Live-Aufruf ist
+    # derselbe Endpunkt, den auch enrich_player() im Volllauf nutzt, kostet
+    # pro Spieler nur POOL_CALL_DELAY (aktuell 0.25s) und der Kader hat
+    # ueblicherweise 14-17 Spieler - also ein paar Sekunden Mehrlaufzeit,
+    # dafuer ist die Archivzeile fuer den Kader jetzt genauso frisch und
+    # unabhaengig vom Dump-Zustand wie fuer den Rest des Pools. squad.json
+    # bleibt nur noch Fallback, falls der Live-Aufruf fuer einen Kaderspieler
+    # ausnahmsweise fehlschlaegt.
     squad_by_id = {str(p.get("i")): p for p in squad_players}
     pool_points = {}
     pool_failed = []
@@ -931,8 +943,8 @@ def main():
     else:
         print("  players.json nicht erreichbar, Archiv bleibt diese Woche kaderweit.")
 
-    pool_ids_needed = [str(p.get("i")) for p in pool
-                       if p.get("i") and str(p.get("i")) not in squad_by_id]
+    pool_ids_needed = sorted({str(p.get("i")) for p in pool if p.get("i")}
+                             | set(squad_by_id.keys()))
 
     # Besitzer je Spieler: fuer den eigenen Kader trivial Kai selbst, fuer
     # den Rest des Pools steht "owner_name" schon in players.json, dort
@@ -947,26 +959,29 @@ def main():
     lid = str((league.get("league") or {}).get("i") or "")
     if pool_ids_needed and lid and kb_email and kb_password:
         print(f"Logge bei Kickbase ein, um Saisonpunkte fuer "
-              f"{len(pool_ids_needed)} Pool-Spieler zu holen...")
+              f"{len(pool_ids_needed)} Spieler (Kader + Pool) live zu holen...")
         kb_session = kb_login(kb_email, kb_password)
         if kb_session:
             pool_points, pool_failed = kb_fetch_pool_points(kb_session, lid, pool_ids_needed)
         else:
-            print("  Kein Login moeglich, Pool bleibt diese Woche ohne Saisonpunkte.")
+            print("  Kein Login moeglich, Kader und Pool bleiben diese Woche ohne "
+                  "live geholte Saisonpunkte (Kader faellt auf squad.json zurueck).")
     elif pool_ids_needed:
         print("  KICKBASE_EMAIL/KICKBASE_PASSWORD fehlen oder keine Liga-ID, "
-              "Pool bleibt diese Woche ohne Saisonpunkte.")
+              "Kader und Pool bleiben diese Woche ohne live geholte Saisonpunkte "
+              "(Kader faellt auf squad.json zurueck).")
 
     def build_row(pid, base, is_squad):
+        # squad.json (base) ist nur noch der Fallback: der Live-Aufruf oben
+        # deckt jetzt Kader und Pool gleich ab, dieselbe Quelle fuer alle.
         season = num(base.get("p"))
         ap = num(base.get("ap"))
         sec = num(base.get("sec"))
-        if not is_squad:
-            live = pool_points.get(pid)
-            if live:
-                season = num(live.get("p"))
-                ap = num(live.get("ap"))
-                sec = num(live.get("sec"))
+        live = pool_points.get(pid)
+        if live:
+            season = num(live.get("p"))
+            ap = num(live.get("ap"))
+            sec = num(live.get("sec"))
         mv = num(base.get("mv"))
         md = None
         if season is not None:
@@ -1060,6 +1075,23 @@ def main():
         was = "vorlaeufige" if any(is_provisional(r) for r in replaced_p + replaced_l) else "endgueltige"
         print(f"  Ersetzt eine bereits vorhandene {was} Zeile fuer Spieltag {nr} "
               f"({len(replaced_p)} Spieler-, {len(replaced_l)} Managerzeilen).")
+
+    # Besitzer einer schon archivierten Zeile fuer DIESEN Spieltag bleibt
+    # stehen, statt bei jedem weiteren Lauf (Sonntag 22 Uhr, Montag 22 Uhr,
+    # Montag endgueltig...) neu aus dem gerade aktuellen Kader berechnet zu
+    # werden. Sonst wuerde ein Transfer, der zeitlich nach dem eigentlichen
+    # Spieltag passiert - Kickbase erlaubt Kaeufe/Verkaeufe jederzeit, nicht
+    # nur zwischen den Spieltagen -, rueckwirkend den fuer diesen Spieltag
+    # archivierten Kader verfaelschen. Nur beim allerersten Lauf fuer einen
+    # neuen Spieltag gibt es noch keine alte Zeile, dann gilt der Kader von
+    # jetzt als bester verfuegbarer Stand.
+    old_owner_by_pid = {r.get("player_id"): r.get("owner")
+                        for r in replaced_p if r.get("owner")}
+    if old_owner_by_pid:
+        for row in new_p:
+            old_owner = old_owner_by_pid.get(row["player_id"])
+            if old_owner and row.get("owner") != old_owner:
+                row["owner"] = old_owner
 
     csv_p = render_csv(PLAYER_FIELDS, hist_p + new_p)
     csv_l = render_csv(LEAGUE_FIELDS, hist_l + new_l)
