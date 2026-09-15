@@ -978,13 +978,30 @@ def main():
         ap = num(base.get("ap"))
         sec = num(base.get("sec"))
         live = pool_points.get(pid)
+        ph_by_nr = {}
         if live:
             season = num(live.get("p"))
             ap = num(live.get("ap"))
             sec = num(live.get("sec"))
+            # "ph" kommt neuester Spieltag zuerst, umgedreht entspricht
+            # Index 0 dann Spieltag 1 (siehe backfill_all_matchdays).
+            for i, entry in enumerate(reversed(live.get("ph") or [])):
+                ph_by_nr[i + 1] = entry
         mv = num(base.get("mv"))
         md = None
-        if season is not None:
+        exact = ph_by_nr.get(nr)
+        if exact is not None:
+            # "ph" nennt die ECHTEN Punkte je Spieltag, exakt statt Diff
+            # gegen die letzte archivierte Zeile. Deckt vor allem den Fall,
+            # dass fuer diesen Spieler noch nie eine Vorspieltag-Zeile
+            # existiert (z.B. gerade erst gekauft, oder erst jetzt im Pool
+            # gelistet obwohl er den Spieltag laengst gespielt hat) - sonst
+            # bliebe matchday_points dann dauerhaft leer statt exakt.
+            if exact.get("hp") and exact.get("p") is not None:
+                md = num(exact.get("p"))
+            elif exact.get("hp") is False:
+                md = 0
+        if md is None and season is not None:
             if pid in prev_pts_by_id:
                 md = season - prev_pts_by_id[pid]
             elif pid not in archived_count and ap is not None and abs(season - ap) < 0.001:
