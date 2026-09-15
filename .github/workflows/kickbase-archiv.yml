@@ -24,6 +24,19 @@ on:
     - cron: "45 18 * * 0"   # So 19:45 MEZ
     - cron: "0 20 * * 0"    # So 22:00 MESZ
     - cron: "0 21 * * 0"    # So 22:00 MEZ
+    # Zusaetzlich Montag 22:00 (Kais Wunsch: Punkte moeglichst schon zum
+    # Marktwert-Update verfuegbar, nicht erst um 23:15). Bewusst weiterhin
+    # PROVISIONAL, nicht final: an den meisten Spieltagen ist bis 22:00 laengst
+    # alles abgepfiffen (Sa/So-Spiele), dann steht hier praktisch schon der
+    # richtige Stand, nur eben mit final="vorlaeufig" markiert. Gibt es aber
+    # ein Bundesliga-Montagsspiel (Anstoss 20:30), laeuft das um 22:00 noch,
+    # ohne Fixture-Daten in der Pipeline laesst sich das nicht zuverlaessig
+    # erkennen - deshalb bleibt der ENDGUELTIGE Stand (final="ja") bewusst bei
+    # 23:15, sicher nach jedem Montagsspiel. Sind die Zahlen um 22:00 schon
+    # final, wird um 23:15 exakt dieselbe Zeile nochmal geschrieben, nur mit
+    # final="ja" statt "vorlaeufig" - kein Datenverlust, keine Dopplung.
+    - cron: "0 20 * * 1"    # Mo 22:00 MESZ
+    - cron: "0 21 * * 1"    # Mo 22:00 MEZ
   workflow_dispatch:
     inputs:
       force:
