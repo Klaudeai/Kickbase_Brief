@@ -40,6 +40,7 @@ import hashlib
 import io
 import json
 import os
+import statistics
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -63,6 +64,19 @@ NOISE_KEYS = {
 
 MV_HISTORY_DAYS = 21      # enough to see a trend, not a novel
 PERF_MATCHDAYS = 5        # recent form
+
+# Kalibriert von Kai (Feature-Request 24.09.): Startbudget aller Manager zu
+# Saisonbeginn, bevor irgendein Transfer stattfand.
+START_BUDGET_KALIBRIERT = 48_700_000
+
+# Marktwert-Segmente fuer bid_profiles (Kai, 24.09., Feature-Request), (von,
+# bis) in Euro, bis=None heisst nach oben offen.
+BID_PROFILE_SEGMENTS = [
+    (0, 3_000_000),
+    (3_000_000, 10_000_000),
+    (10_000_000, 20_000_000),
+    (20_000_000, None),
+]
 FORM_KEYS_MAX = 6         # numeric fields kept per matchday
 ACTIVITY_WINDOW_DAYS = 30 # how far back the transfer history should reach
 ACTIVITY_MAX_PAGES = 6    # hard stop so a chatty league cannot run away
@@ -477,6 +491,21 @@ def index_by_id(payload):
     }
 
 
+def _match_own_ranking_row(ranking_rows, my_uid, my_place):
+    """Finds Kai's own row in the ranking list. Prefers the stable user_id
+    (Feld i) once known; only falls back to spl == league.pl, which can be
+    briefly stale mid-run during a rank change (observed 21.09.: matched
+    "nico" instead of Kai) - see the my_identity note in collect() for the
+    full story. Returns (row_or_None, match_note)."""
+    if my_uid:
+        row = next((r for r in ranking_rows if r.get("i") == my_uid), None)
+        if row:
+            return row, "user_id (Feld i in der ranking-Zeile) == my_identity.user_id"
+    row = next((r for r in ranking_rows if r.get("spl") == my_place), None)
+    return row, ("spl == league.pl (user_id noch nicht bekannt oder "
+                "ranking-Zeile nicht gefunden)")
+
+
 def collect(league_entry, me_user, state=None, mode="full", prev=None,
            backfill_transfers=False):
     lid = league_entry["i"]
@@ -529,7 +558,14 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
             "eine Kickbase-Standardregel (33 % des Teamwerts als Kreditrahmen) "
             "und nicht aus der API bestaetigt. Verkaufsbonus greift nur bei "
             "selbst gekauften Spielern mit Gewinn - siehe purchase_price_est "
-            "und acquired in squad.json."
+            "und acquired in squad.json. WARNUNG zu matchdays_total/"
+            "current_matchday (Felder mgm/mgc aus dem overview-Endpunkt): "
+            "nachweislich falsch (zeigten 18 bzw. 11, waehrend die Bundesliga "
+            "34 Spieltage hat und tatsaechlich erst Spieltag 4 gespielt war), "
+            "vermutlich ein anderer Kickbase-interner Zaehler als der "
+            "Bundesliga-Spieltag. NIEMALS als Spieltagsnummer verwenden. Die "
+            "verlaessliche Zaehlung ist die Spalte nr in history_players.csv/"
+            "history_league.csv."
         ),
     }
     league["rules"] = rules
@@ -541,11 +577,18 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
         league["budget_detail"] = {
             **scalars(budget),
             "note": (
-                "b = freies Budget. pbaa ist negativ und entspricht sehr "
-                "wahrscheinlich dem in offenen Geboten gebundenen Kapital, "
-                "pbas dem Spielraum inklusive Kreditrahmen. Einzelne Gebote "
-                "gibt die API nicht heraus (offers-Endpoint nur schreibend); "
-                "die Zahl offener Gebote je Listing steht als ofc in market.json."
+                "b = freies Budget. pbaa = b minus die Summe aller offenen "
+                "eigenen Gebote, also das Budget, das uebrig bleibt, WENN "
+                "alle offenen Gebote zuschlagen (am 24.09. exakt nachgemessen: "
+                "b - Summe offener Gebote = pbaa, auf den Cent genau). Kein "
+                "\"gebundenes Kapital\" im Sinne einer Reservierung, sondern "
+                "eine Worst-Case-Vorschau. pbas ist in allen bisherigen "
+                "Messungen exakt identisch mit b, enthaelt keinen "
+                "Kreditrahmen und keine zusaetzliche Information - nicht als "
+                "Spielraum inklusive Kredit verwenden. Einzelne Gebote gibt "
+                "die API nicht heraus (offers-Endpoint nur schreibend); die "
+                "Zahl offener EIGENER Gebote je Listing steht als ofc in "
+                "market.json (siehe Note dort, das ist keine Konkurrenzzahl)."
             ),
         }
 
@@ -792,7 +835,21 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
             rec["expires_at"] = None
             rec["expires_at_source"] = "Angebot eines Mitspielers, laeuft nicht ab"
         elif remaining and 0 < remaining < 7 * 86400:
-            rec["expires_at"] = (now + timedelta(seconds=remaining)).isoformat()
+            # Auf die volle Minute gerundet statt auf die Sekunde/Mikrosekunde
+            # genau: "now" lag bei jedem Lauf ein paar Sekunden anders, und
+            # dieselbe, weiterhin offene Auktion bekam dadurch bei jedem
+            # erneuten Sehen ein neues expires_at - das brach den
+            # Upsert-Schluessel (player_id, expires_at) in
+            # history_my_bids.csv und erzeugte pro Lauf eine neue Zeile statt
+            # die bestehende zu aktualisieren (Kai, 24.09., Bug 4: 98 Zeilen
+            # im Archiv fuer nur 24 tatsaechlich verschiedene Gebote,
+            # 17 Zeilen allein fuer einen einzigen Spieler mit
+            # Sekunden-auseinanderliegenden expires_at-Werten). Minutenraster
+            # reicht als Praezision voellig, ein Countdown in Sekunden ist
+            # ohnehin nicht sinnvoll unterscheidbar.
+            expiry = (now + timedelta(seconds=remaining)).replace(
+                second=0, microsecond=0)
+            rec["expires_at"] = expiry.isoformat()
             rec["expires_at_source"] = "api_restlaufzeit"
         else:
             rec["expires_at"] = None
@@ -811,7 +868,11 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
             "abgegeben', NICHT 'ein Konkurrent bietet mit'. ofc=0 heisst nur, "
             "dass ich selbst kein Gebot habe. Die Konkurrenz laesst sich "
             "ausschliesslich indirekt schaetzen (Marktwerttrend, Attraktivitaet "
-            "des Spielers, Bietverhalten der Mitspieler in transfers_by_buyer)."
+            "des Spielers, Bietverhalten der Mitspieler in transfers_by_buyer). "
+            "In my_open_bids heisst genau dieser Wert zusaetzlich own_bid_count "
+            "- der Name competing_offers dort ist irrefuehrend und bleibt nur "
+            "aus Kompatibilitaet stehen, own_bid_count ist derselbe Wert "
+            "unmissverstaendlich benannt."
         ),
     }
 
@@ -841,17 +902,35 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
         None,
     )
 
+    # Beides ist nur zufaellig da: my_name braucht ein eigenes Markt-Listing,
+    # my_uid ein eigenes offenes Gebot, in dem Moment als der Dump lief. Ohne
+    # beides bleibt my_identity leer, obwohl die Identitaet sich nicht
+    # geaendert hat - nur gerade nichts davon sichtbar war. state["identity"]
+    # merkt sich den zuletzt sicher ermittelten Wert ueber Laeufe hinweg
+    # (gleiches Prinzip wie state["listings"] fuer first_seen_at), ein
+    # frischer Fund ueberschreibt ihn, ein leerer Fund faellt einfach darauf
+    # zurueck (Kai, 24.09., Bug 13).
+    prev_identity = (state or {}).get("identity") or {}
+    my_name = my_name or prev_identity.get("manager_name")
+    my_uid = my_uid or prev_identity.get("user_id")
+
     # league.tv (Teamwert im league-Objekt) hinkt der echten Tabelle spuerbar
     # hinterher, teils um zweistellige Millionenbetraege. Die ranking-Zeile
     # ist tagesaktuell, darum place/season_points/team_value von dort holen.
     # Budget steht in der ranking-Zeile NICHT (dort existiert kein
     # entsprechendes Feld); me.b ist die einzige verlaessliche Quelle dafuer
     # und wird schon in kickbase_history.py so verwendet.
+    #
+    # Abgleich bevorzugt user_id (Feld i in jeder ranking-Zeile) statt
+    # spl == league.pl: league.pl kann bei einem Tabellenplatzwechsel exakt
+    # zwischen zwei fast gleichzeitigen Abfragen innerhalb desselben Laufs
+    # kurz veraltet sein, dann matcht spl auf die Zeile eines anderen
+    # Managers (am 21.09. beobachtet: Treffer auf "nico" statt Kai). Die
+    # user_id aendert sich nie, ist also der robustere Schluessel, sobald sie
+    # bekannt ist.
     my_place = (league.get("league") or {}).get("pl")
-    me_row = next(
-        (r for r in (league.get("ranking") or []) if r.get("spl") == my_place),
-        None,
-    )
+    ranking_rows = league.get("ranking") or []
+    me_row, match_note = _match_own_ranking_row(ranking_rows, my_uid, my_place)
     league["my_identity"] = {
         "manager_name": my_name,
         "user_id": my_uid,
@@ -862,10 +941,10 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
         "budget": (league.get("me") or {}).get("b"),
         "derived_from": (
             "Kader-IDs gegen Marktlistings; user_id aus uoid der eigenen "
-            "Gebote; place/season_points/team_value aus der ranking-Zeile "
-            "mit spl == league.pl (league.tv ist oft veraltet); "
-            "budget aus me.b (nicht aus ranking, dort gibt es kein "
-            "Budget-Feld)."
+            "Gebote, sonst aus state.json vom letzten Lauf uebernommen "
+            f"(dieser Lauf: {match_note}); manager_name genauso mit "
+            "state.json-Fallback; budget aus me.b (nicht aus ranking, dort "
+            "gibt es kein Budget-Feld)."
         ),
     }
 
@@ -880,7 +959,14 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
             "market_value": p.get("mv"),
             "bid_vs_mv_pct": round((p["my_bid"] / p["mv"] - 1) * 100, 1)
             if p.get("mv") else None,
+            # "competing_offers" bleibt aus Kompatibilitaetsgruenden stehen
+            # (Feldname wird vermutlich schon ausgelesen), ist aber trotz
+            # offers_note oben ein irrefuehrender Name: der Wert zaehlt NUR
+            # Kais eigene Gebote (0 oder 1), keine Konkurrenz. own_bid_count
+            # ist derselbe Wert unter einem Namen, der nicht erst die Note
+            # braucht, um richtig verstanden zu werden (Kai, 24.09., Bug 9).
             "competing_offers": p.get("ofc"),
+            "own_bid_count": p.get("ofc"),
             "expires_at": p.get("expires_at"),
             "owner_name": p.get("owner_name"),
         }
@@ -953,11 +1039,47 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
         rec = {"user_id": uid, "name": u.get("n"), "ranking": scalars(u)}
         rsquad = try_get(f"/leagues/{lid}/managers/{uid}/squad", "rival squad")
         if rsquad:
-            rec["squad"] = [scalars(p) for p in (find_longest_list(rsquad) or [])]
+            # derive_metrics() ergaenzt bei eigenem Kader/Markt ein volles
+            # "name"-Feld (Vor- + Nachname) - das fehlte hier bislang, sodass
+            # rivals[].squad als einzige Kaderliste beim knappen "n" (nur
+            # Nachname) blieb. Gleicher Aufbau wie squad.json/market.json,
+            # damit ueberall dasselbe Namensfeld in derselben Schreibweise
+            # steht (Kai, 24.09., Bug 6).
+            rec["squad"] = [derive_metrics(scalars(p)) for p in (find_longest_list(rsquad) or [])]
         dash = try_get(f"/leagues/{lid}/managers/{uid}/dashboard", "rival dashboard")
         if dash:
             rec["dashboard"] = scalars(dash)
         rivals.append(rec)
+
+    # ranking[].tv ist der Teamwert-Snapshot vom letzten gewerteten Spieltag,
+    # kein Live-Wert - Kaeufe/Verkaeufe seit Spieltagsende tauchen dort nicht
+    # auf. squad_value ist die Summe der AKTUELLEN Marktwerte (aus squad.json
+    # bzw. rivals[].squad, beides frisch von diesem Lauf) und zeigt den
+    # wirklich heutigen Kaderwert (Kai, 24.09., Bug 8). Nur in Volllaeufen
+    # berechenbar, weil rivals[].squad im Schnelllauf leer bleibt.
+    def _sum_mv(players):
+        return sum(
+            p.get("mv") for p in players
+            if isinstance(p.get("mv"), (int, float)) and not isinstance(p.get("mv"), bool)
+        )
+
+    if not light:
+        squad_value_by_uid = {}
+        if my_uid:
+            squad_value_by_uid[my_uid] = _sum_mv(squad_players)
+        for r in rivals:
+            squad_value_by_uid[r.get("user_id")] = _sum_mv(r.get("squad") or [])
+        for row in (league.get("ranking") or []):
+            uid_ = row.get("i")
+            if uid_ in squad_value_by_uid:
+                row["squad_value"] = squad_value_by_uid[uid_]
+        league["ranking_note"] = (
+            "tv ist der Teamwert-Snapshot vom letzten gewerteten Spieltag "
+            "(kann seither veraltet sein durch Transfers). squad_value ist "
+            "die Summe der aktuellen Marktwerte aus squad.json/rivals[].squad "
+            "von diesem Lauf, also der tagesaktuelle Kaderwert - nur in "
+            "Volllaeufen berechnet, im Schnelllauf fehlt das Feld."
+        )
 
     # ---- full player pool ----
     # There is no "all players" endpoint, but every club's squad is readable
@@ -1020,7 +1142,11 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
         "Falls die API das Budget der Mitspieler liefert, steht es in "
         "rivals[].dashboard bzw. rivals[].ranking."
     )
-    new_state = {"listings": new_listing_state, "updated_at": stamp}
+    new_state = {
+        "listings": new_listing_state,
+        "identity": {"manager_name": my_name, "user_id": my_uid},
+        "updated_at": stamp,
+    }
     players_file = {"fetched_at": stamp, "players": pool,
                     "note": league["player_pool_note"]}
     return (league, market, squad, {"fetched_at": stamp, "rivals": rivals},
@@ -1343,6 +1469,131 @@ def _mv_from_history_players(hist_players_rows, pid, day):
     return best[1] if best else None
 
 
+def build_manager_budgets(managers, transfer_rows, tracking_start_date, now_date,
+                          max_squad_size, max_players_per_club):
+    """Budget-Schaetzung je Manager (Kai, 24.09., Feature-Request).
+
+    managers: Liste von dicts {name, user_id, squad, team_value}. squad ist
+    die jeweilige Kaderliste (Feldform wie squad.json/rivals[].squad, also
+    mit mv und team/tid).
+
+    budget_est ist NIE "sicher": die Formel startet bei Saisonbeginn, aber
+    die allererste Kaderzuteilung (Draft/Los) vor dem ersten echten Transfer
+    ist selbst kein Transfer und steht nirgends im Archiv - jeder Manager
+    hatte schon vor Tag 1 des Trackings eine Ausgangslage, die wir nicht
+    sehen. Deshalb immer "geschaetzt", nie "sicher".
+    """
+    tage = max((now_date - tracking_start_date).days, 0)
+    zeitbonus = 100_000 * tage
+
+    # Ereignismodell des Feeds (siehe collect(), etype==15): ein Kauf von
+    # einem Mitspieler bekommt kind="kauf" MIT gesetztem seller - es gibt
+    # kein eigenes "verkauf"-kind fuer Manager-zu-Manager-Verkaeufe. kind=
+    # "verkauf" heisst stattdessen "kein Kaeufer, nur ein Verkaeufer" = Kai
+    # bzw. der Manager hat automatisch an Kickbase zurueckverkauft (Listing
+    # abgelaufen). Beides ist fuer den Verkaeufer echtes Geld, darum zaehlen
+    # hier BEIDE kinds als Verkauf, sobald seller passt - nur nach buyer
+    # gefiltert zu zaehlen (wie eine erste Fassung das tat) verlor jeden
+    # Manager-zu-Manager-Verkauf komplett.
+    rows = []
+    for m in managers:
+        name = m.get("name")
+        squad = m.get("squad") or []
+        kaeufe = [t for t in transfer_rows
+                 if t.get("kind") == "kauf" and t.get("buyer") == name]
+        verkaeufe = [t for t in transfer_rows
+                    if t.get("kind") in ("kauf", "verkauf") and t.get("seller") == name]
+
+        def _sum_price(rows_):
+            total = 0.0
+            for r in rows_:
+                try:
+                    total += float(r.get("price") or 0)
+                except (TypeError, ValueError):
+                    pass
+            return total
+
+        kaufpreise = _sum_price(kaeufe)
+        verkaufserloese = _sum_price(verkaeufe)
+        budget_est = (START_BUDGET_KALIBRIERT + verkaufserloese - kaufpreise
+                     + zeitbonus)
+
+        tv = m.get("team_value")
+        kreditrahmen = round(0.33 * tv) if isinstance(tv, (int, float)) else 0
+        max_gebot = round(budget_est + kreditrahmen)
+
+        club_counts = {}
+        for p in squad:
+            club = p.get("team") or p.get("tn")
+            if club:
+                club_counts[club] = club_counts.get(club, 0) + 1
+        clubs_am_limit = sorted(
+            c for c, n in club_counts.items()
+            if isinstance(max_players_per_club, (int, float)) and n >= max_players_per_club
+        )
+
+        rows.append({
+            "manager": name,
+            "budget_est": round(budget_est),
+            "budget_est_confidence": "geschaetzt",
+            "kreditrahmen": kreditrahmen,
+            "max_gebot": max_gebot,
+            "squad_size": len(squad),
+            "freie_kaderplaetze": (
+                max_squad_size - len(squad)
+                if isinstance(max_squad_size, (int, float)) else None
+            ),
+            "clubs_am_limit": clubs_am_limit,
+            "kaeufe_gesamt": len(kaeufe),
+            "verkaeufe_gesamt": len(verkaeufe),
+        })
+    return rows
+
+
+def build_bid_profiles(manager_names, transfer_rows):
+    """Overpay-Kalibrierung je Manager und Marktwert-Segment (Kai, 24.09.,
+    Feature-Request). Segmentiert Kaeufe jedes Managers nach dem
+    Marktwert zum Transferzeitpunkt (market_value_at_transfer) in feste
+    Euro-Segmente (BID_PROFILE_SEGMENTS) und fasst pro Segment n,
+    median_overpay_pct und max_overpay_pct zusammen.
+
+    Nur Zeilen mit mv_source != "unbekannt" fliessen ein - ohne
+    rekonstruierten Marktwert gibt es auch keinen Overpay-Prozentsatz,
+    sondern eine leere Zelle (siehe overpay_pct in build_transfer_rows), die
+    hier faelschlich als 0 % einginge statt einfach zu fehlen. Ein Segment
+    mit n < 3 wird trotzdem ausgegeben (nicht unterschlagen), ist aber
+    statistisch duenn - das gehoert in die Einordnung, wenn das benutzt
+    wird, nicht in die Zahl selbst."""
+    profiles = []
+    for name in manager_names:
+        kaeufe = [
+            t for t in transfer_rows
+            if t.get("kind") == "kauf" and t.get("buyer") == name
+            and t.get("mv_source") not in (None, "", "unbekannt")
+        ]
+        segments = []
+        for lo, hi in BID_PROFILE_SEGMENTS:
+            in_segment = []
+            for t in kaeufe:
+                try:
+                    mv = float(t.get("market_value_at_transfer"))
+                    pct = float(t.get("overpay_pct"))
+                except (TypeError, ValueError):
+                    continue
+                if mv >= lo and (hi is None or mv < hi):
+                    in_segment.append(pct)
+            segments.append({
+                "von": lo,
+                "bis": hi,
+                "n": len(in_segment),
+                "median_overpay_pct": (round(statistics.median(in_segment), 1)
+                                       if in_segment else None),
+                "max_overpay_pct": round(max(in_segment), 1) if in_segment else None,
+            })
+        profiles.append({"manager": name, "segments": segments})
+    return profiles
+
+
 def build_transfer_rows(transfers, mv_index, hist_players_rows):
     """Raw transfer events -> archive rows with market value at the time of
     the transfer and overpay, wherever that value is still reconstructable.
@@ -1437,6 +1688,57 @@ def merge_transfer_archive(repo, token, gist_id, gist_token, transfers,
     )
 
     existing_rows = parse_transfer_csv(existing_text)
+
+    # Nachtraeglicher Versuch fuer Zeilen, die beim ersten Mal mv_source
+    # "unbekannt" bekamen: history_players.csv war zu dem Zeitpunkt oft noch
+    # nicht weit genug zurueck archiviert, um _mv_from_history_players()
+    # etwas liefern zu lassen. Das Archiv waechst aber jede Woche weiter
+    # zurueck (neue Spieltage kommen hinzu), also kann ein spaeterer Lauf
+    # genau dieselbe Zeile jetzt aufloesen - bisher blieb sie fuer immer
+    # "unbekannt" stehen, weil existing_rows nie erneut durch
+    # build_transfer_rows() lief (Kai, 24.09., Bug 11). Nur nachtraeglich
+    # AUFFUELLEN, nie eine schon aufgeloeste Zeile anfassen.
+    resolved_n = 0
+    for r in existing_rows:
+        if r.get("mv_source") != "unbekannt":
+            continue
+        pid = str(r.get("player_id") or "")
+        at_raw = r.get("at")
+        if not (pid and at_raw):
+            continue
+        try:
+            day = datetime.fromisoformat(str(at_raw).replace("Z", "+00:00")).date()
+        except Exception:
+            continue
+        mv, source = None, None
+        hist = mv_index.get(pid)
+        if hist:
+            exact = _mv_at_date(hist, day)
+            if exact is not None:
+                mv, source = exact, "mv_history_exakt"
+        if mv is None:
+            approx = _mv_from_history_players(hist_players_rows, pid, day)
+            if approx is not None:
+                mv, source = approx, "history_players_naeherung"
+        if mv is None:
+            continue
+        # existing_rows kommt aus dem geparsten CSV, price ist dort also ein
+        # String - anders als im frischen Pfad in build_transfer_rows(), wo
+        # price noch die rohe Zahl aus der API ist.
+        try:
+            price = float(r.get("price")) if r.get("price") not in (None, "") else None
+        except (TypeError, ValueError):
+            price = None
+        r["market_value_at_transfer"] = int(mv)
+        if isinstance(price, (int, float)) and mv:
+            r["overpay"] = round(price - mv)
+            r["overpay_pct"] = round((price / mv - 1) * 100, 1)
+        r["mv_source"] = source
+        resolved_n += 1
+    if resolved_n:
+        print(f"  Nachtraeglich aufgeloest: {resolved_n} vorher 'unbekannte' "
+              f"mv_source-Zeile(n) in history_transfers.csv.")
+
     known_ids = {r.get("event_id") for r in existing_rows if r.get("event_id")}
     known_composite = {
         (r.get("at"), r.get("player_id"), r.get("buyer"), r.get("seller"), r.get("price"))
@@ -1459,7 +1761,8 @@ def merge_transfer_archive(repo, token, gist_id, gist_token, transfers,
     new_rows = build_transfer_rows(new_transfers, mv_index, hist_players_rows)
     all_rows = existing_rows + new_rows
     all_rows.sort(key=lambda r: r.get("at") or "")
-    return render_transfer_csv(all_rows), len(new_rows), len(all_rows), all_rows
+    return (render_transfer_csv(all_rows), len(new_rows), len(all_rows),
+            all_rows, resolved_n)
 
 
 # --------------------------------------------------------------------------
@@ -1508,7 +1811,7 @@ def _parse_ts(s):
         return None
 
 
-def _resolve_bid(row, squad_players, transfer_rows, now_iso):
+def _resolve_bid(row, squad_players, transfer_rows, now_iso, my_manager_name=None):
     """A bid that fell out of my_open_bids - figure out what happened to
     it, without ever guessing. Mutates and returns row; row['status'] stays
     'offen'/'unklar' (tried again next run) until a real answer is found,
@@ -1534,10 +1837,28 @@ def _resolve_bid(row, squad_players, transfer_rows, now_iso):
                 continue
             at = _parse_ts(t.get("at"))
             if at and expires <= at <= cutoff:
+                # "acquired"/"purchase_price" in squad.json koennen direkt
+                # nach einem Kauf kurz leer sein (siehe Zahlenfalle), dann
+                # greift der squad.json-Zweig oben noch nicht. Ohne diesen
+                # Check wuerde ein SELBST gewonnenes Gebot hier trotzdem als
+                # "verloren" archiviert, weil das Transfer-Archiv den Kauf
+                # zwar findet, aber den Kaeufer nie mit dem eigenen Namen
+                # abgleicht (Kai, 24.09., Bug 3).
+                buyer = t.get("buyer") or ""
+                if my_manager_name and buyer == my_manager_name:
+                    row["status"] = "gewonnen"
+                    row["resolved_at"] = t.get("at") or now_iso
+                    row["resolved_price"] = t.get("price") or ""
+                    row["resolved_buyer"] = "ich"
+                    row["resolved_note"] = (
+                        "eigener Kauf im Transfer-Archiv gefunden (squad.json "
+                        "hatte acquired/purchase_price noch nicht gesetzt)"
+                    )
+                    return row
                 row["status"] = "verloren"
                 row["resolved_at"] = t.get("at") or ""
                 row["resolved_price"] = t.get("price") or ""
-                row["resolved_buyer"] = t.get("buyer") or "unbekannt"
+                row["resolved_buyer"] = buyer or "unbekannt"
                 row["resolved_note"] = ("Kauf durch anderen Manager im "
                                         "Transfer-Archiv gefunden")
                 return row
@@ -1554,8 +1875,53 @@ def _resolve_bid(row, squad_players, transfer_rows, now_iso):
     return row
 
 
+def _collapse_drifted_bid_duplicates(rows):
+    """One-time cleanup for rows the pre-fix expires_at drift already wrote
+    (Kai, 24.09., Bug 4): same player, same bid amount and status, but
+    expires_at a few seconds apart because it used to be computed fresh
+    (down to the microsecond) on every single run instead of rounded to the
+    minute. Collapses those into a single row (earliest first_seen, latest
+    last_seen_open kept) without touching genuinely different bids - a real
+    second bid on the same player normally sits hours apart, not seconds."""
+    by_pid = {}
+    for r in rows:
+        by_pid.setdefault(r.get("player_id"), []).append(r)
+
+    kept = []
+    for pid, group in by_pid.items():
+        group.sort(key=lambda r: r.get("expires_at") or "")
+        clusters = []
+        for r in group:
+            placed = False
+            for cluster in clusters:
+                last = cluster[-1]
+                t1, t2 = _parse_ts(last.get("expires_at")), _parse_ts(r.get("expires_at"))
+                same_bucket = (
+                    t1 and t2 and abs((t2 - t1).total_seconds()) <= 120
+                    and (last.get("bid_amount") or "") == (r.get("bid_amount") or "")
+                    and (last.get("status") or "") == (r.get("status") or "")
+                )
+                if same_bucket:
+                    cluster.append(r)
+                    placed = True
+                    break
+            if not placed:
+                clusters.append([r])
+        for cluster in clusters:
+            if len(cluster) == 1:
+                kept.append(cluster[0])
+                continue
+            merged = dict(cluster[-1])
+            merged["first_seen"] = min(
+                (c.get("first_seen") or "" for c in cluster), default=""
+            ) or cluster[0].get("first_seen", "")
+            merged["expires_at"] = max(c.get("expires_at") or "" for c in cluster)
+            kept.append(merged)
+    return kept
+
+
 def merge_my_bids_archive(repo, token, gist_id, gist_token, open_bids,
-                          squad_players, transfer_rows):
+                          squad_players, transfer_rows, my_manager_name=None):
     """Upserts every currently open bid and tries to resolve any bid that
     is no longer open and still unresolved. Returns the merged CSV text,
     how many rows were new/updated/newly resolved, and the new total."""
@@ -1563,10 +1929,15 @@ def merge_my_bids_archive(repo, token, gist_id, gist_token, open_bids,
         repo, token, gist_id, gist_token,
         "data/history_my_bids.csv", "history_my_bids.csv",
     )
+    parsed_rows = parse_my_bids_csv(existing_text)
+    cleaned_rows = _collapse_drifted_bid_duplicates(parsed_rows)
     by_key = {(r.get("player_id"), r.get("expires_at")): r
-             for r in parse_my_bids_csv(existing_text)}
+             for r in cleaned_rows}
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    changed = 0
+    # Zaehlt auch als Aenderung, wenn die einmalige Bereinigung oben
+    # bereits Zeilen zusammengelegt hat - sonst wuerde ein Lauf ohne neue
+    # Gebote das bereinigte Archiv gar nicht erst schreiben.
+    changed = len(parsed_rows) - len(cleaned_rows)
 
     open_keys = set()
     for b in open_bids:
@@ -1601,7 +1972,7 @@ def merge_my_bids_archive(repo, token, gist_id, gist_token, open_bids,
         if key in open_keys or row.get("status") not in ("offen", "unklar"):
             continue
         before = row.get("status")
-        _resolve_bid(row, squad_players, transfer_rows, now_iso)
+        _resolve_bid(row, squad_players, transfer_rows, now_iso, my_manager_name)
         if row.get("status") != before:
             changed += 1
 
@@ -1682,6 +2053,104 @@ def main():
     )
     transfers_full = league.pop("_transfers_full", [])
     league["dump_mode"] = mode
+
+    # ---- manager_budgets: Budget-/Gebotsschaetzung je Manager (Kai, 24.09.,
+    # Feature-Request). Braucht rivals[].squad, das nur im Volllauf gefuellt
+    # wird. Liest history_transfers.csv frisch aus dem Repo statt auf
+    # transfer_rows von weiter unten zu warten - der Merge dort laeuft erst
+    # NACH dem Haupt-Upload dieses Laufs, ein Tag alte Zahlen fuer eine
+    # Schaetzung zu benutzen ist unproblematisch, eine zweite Upload-Runde
+    # dafuer waere unnoetig kompliziert. ----
+    if mode == "full":
+        ident = league.get("my_identity") or {}
+        hist_t_text = get_text_with_gist_fallback(
+            data_repo, data_token, gist_id, gist_token,
+            "data/history_transfers.csv", "history_transfers.csv",
+        )
+        budget_transfer_rows = parse_transfer_csv(hist_t_text)
+        hist_p_text = get_text_with_gist_fallback(
+            data_repo, data_token, gist_id, gist_token,
+            "data/history_players.csv", "history_players.csv",
+        )
+        hist_p_rows_for_budget = (
+            list(csv.DictReader(io.StringIO(hist_p_text))) if hist_p_text.strip() else []
+        )
+        tracking_start = None
+        for r in hist_p_rows_for_budget:
+            at = r.get("archived_at")
+            if not at:
+                continue
+            try:
+                d = datetime.fromisoformat(str(at).replace("Z", "+00:00")).date()
+            except Exception:
+                continue
+            if tracking_start is None or d < tracking_start:
+                tracking_start = d
+        managers = []
+        if ident.get("manager_name"):
+            managers.append({
+                "name": ident["manager_name"],
+                "user_id": ident.get("user_id"),
+                "squad": squad.get("players") or [],
+                "team_value": ident.get("team_value"),
+            })
+        for r in (rivals.get("rivals") or []):
+            managers.append({
+                "name": r.get("name"),
+                "user_id": r.get("user_id"),
+                "squad": r.get("squad") or [],
+                "team_value": (r.get("ranking") or {}).get("tv"),
+            })
+        if managers and tracking_start:
+            rules = league.get("rules") or {}
+            league["manager_budgets"] = build_manager_budgets(
+                managers, budget_transfer_rows, tracking_start,
+                datetime.now(timezone.utc).date(),
+                rules.get("max_squad_size"), rules.get("max_players_per_club"),
+            )
+            league["manager_budgets_note"] = (
+                "budget_est = Startbudget (48,7 Mio, von Kai kalibriert) + "
+                "Verkaufserloese - Kaufpreise (beide aus history_transfers.csv) "
+                "+ 100.000 pro Tag seit Trackingbeginn "
+                f"({tracking_start.isoformat()}). Kaufpreise = Summe aller "
+                "Zeilen mit kind=kauf und buyer=Manager. Verkaufserloese = "
+                "Summe aller Zeilen mit SELLER=Manager, ueber BEIDE kinds "
+                "(kauf UND verkauf) hinweg - im Feed hat ein Verkauf an einen "
+                "Mitspieler kind=kauf (aus Kaeufersicht benannt, seller ist "
+                "trotzdem gesetzt), nur ein automatischer Rueckverkauf an "
+                "Kickbase ohne Kaeufer bekommt kind=verkauf. Nur nach buyer zu "
+                "filtern haette jeden Mitspieler-Verkauf verloren. Immer "
+                "'geschaetzt', nie 'sicher': die allererste Kaderzuteilung vor "
+                "dem ersten echten Transfer ist selbst kein Transfer und "
+                "steht nirgends im Archiv. kreditrahmen = 0,33 x team_value "
+                "(ranking.tv, Snapshot vom letzten Spieltag - siehe "
+                "ranking_note). clubs_am_limit basiert auf dem AKTUELLEN "
+                "Kader (rivals[].squad von diesem Lauf), max_players_per_club "
+                "aus rules. Datenstand kann einen Lauf alt sein (siehe "
+                "Kommentar im Code, wo history_transfers.csv dafuer gelesen "
+                "wird)."
+            )
+            league["bid_profiles"] = build_bid_profiles(
+                [m["name"] for m in managers if m.get("name")],
+                budget_transfer_rows,
+            )
+            league["bid_profiles_note"] = (
+                "Je Manager und Marktwert-Segment (von/bis in Euro, bis=null "
+                "= nach oben offen) aus seinen eigenen Kaeufen in "
+                "history_transfers.csv: n = Anzahl Kaeufe im Segment, "
+                "median_overpay_pct/max_overpay_pct aus overpay_pct dieser "
+                "Kaeufe. Nur Kaeufe mit bekanntem mv_source (nicht "
+                "'unbekannt') zaehlen mit, siehe mv_source-Erklaerung in "
+                "Abschnitt 4 des Skills. n und beide Prozentwerte sind null, "
+                "wenn keine passenden Kaeufe gefunden wurden - dann NICHT als "
+                "0 % lesen. Ein Segment mit kleinem n (unter 3) ist "
+                "statistisch duenn, das beim Interpretieren mitsagen. "
+                "Segmentgrenzen sind fest (0-3, 3-10, 10-20, 20+ Mio), nicht "
+                "pro Manager angepasst."
+            )
+        else:
+            print("  manager_budgets/bid_profiles uebersprungen: my_identity "
+                  "oder history_players.csv (fuer Trackingbeginn) fehlt.")
 
     failed = [e for e in _probe_log if not e.get("ok")]
     probe = {
@@ -1783,7 +2252,8 @@ def main():
           f"(Kader {ident.get('squad_size')} Spieler)")
     bd = league.get("budget_detail") or {}
     if bd:
-        print(f"  Budget frei {bd.get('b')}, in Geboten gebunden {bd.get('pbaa')}")
+        print(f"  Budget frei {bd.get('b')}, Saldo falls alle offenen Gebote "
+              f"zuschlagen {bd.get('pbaa')}")
     if mode == "full":
         print(f"  Spielerpool: {len(players_file['players'])} Spieler aus allen Vereinen")
     bids = league.get("my_open_bids") or []
@@ -1871,14 +2341,15 @@ def main():
         mv_index = _mv_history_index(
             squad.get("players"), market.get("players"), players_file.get("players"),
         )
-        csv_text, n_new, n_total, transfer_rows = merge_transfer_archive(
+        csv_text, n_new, n_total, transfer_rows, n_resolved = merge_transfer_archive(
             data_repo, data_token, gist_id, gist_token, transfers_full,
             mv_index, hist_players_rows,
         )
+        resolved_note = f", {n_resolved} vorher unbekannte mv_source nachtraeglich aufgeloest" if n_resolved else ""
         print(f"  {len(transfers_full)} Transfers diesen Lauf gesehen, "
               f"{n_new} davon neu, Archiv jetzt {n_total} Zeilen "
-              f"({len(csv_text)} Zeichen)")
-        if n_new:
+              f"({len(csv_text)} Zeichen){resolved_note}")
+        if n_new or n_resolved:
             gist_t_ok = True
             if gist_id and gist_token:
                 gist_t_ok, err = push_gist(gist_id, gist_token,
@@ -1915,6 +2386,7 @@ def main():
     bids_csv, n_bid_changed, n_bid_total = merge_my_bids_archive(
         data_repo, data_token, gist_id, gist_token, open_bids,
         squad.get("players") or [], transfer_rows,
+        (league.get("my_identity") or {}).get("manager_name"),
     )
     print(f"  {len(open_bids)} offene Gebote gerade, {n_bid_changed} Zeilen "
           f"neu/aktualisiert/aufgeloest, Archiv jetzt {n_bid_total} Zeilen "
