@@ -63,6 +63,11 @@ on:
         description: "Einmalkorrektur: vertauschte Spieltag-1/2-Werte aus dem ph-Nachtrag reparieren"
         type: boolean
         default: false
+      rebuild_points:
+        description: "Reparatur: Spieltage neu aus ph rechnen, z.B. 4,5"
+        type: string
+        default: ""k
+
 
 # Eigene Gruppe: das Archiv soll weder den Dump blockieren noch von ihm
 # blockiert werden.
@@ -97,4 +102,6 @@ jobs:
           TEST_SKIP_CHANGE_CHECK: ${{ inputs.test_pool_fetch && '1' || '' }}
           BACKFILL_ALL: ${{ inputs.backfill_all && '1' || '' }}
           FIX_PH_ORDER: ${{ inputs.fix_ph_order && '1' || '' }}
+          REBUILD_POINTS: ${{ inputs.rebuild_points }}
+
         run: python kickbase_history.py
