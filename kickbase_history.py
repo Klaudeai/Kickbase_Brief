@@ -17,7 +17,20 @@ Spieltag sind Summe und Schnittwert zufaellig gleich, ab dem zweiten laufen
 sie auseinander. Die Spieltagspunkte ergeben sich deshalb aus der Differenz
 zum letzten archivierten Stand. recent_form/ap taugen dafuer nicht: dort
 stehen je nach Spieler noch Werte der Vorsaison oder ein Punkteschnitt,
-keine Saisonsumme.
+keine Saisonsumme. Vorrang hat inzwischen ohnehin "ph" (Kickbases eigene
+Punktzahl je Spieltag), die Differenz ist nur noch Rueckfalloption - und
+auch nur dann, wenn der Vergleichsstand GENAU vom Vorspieltag stammt.
+
+Woher die Spieltagsnummer kommt: aus der Laenge von "ph", also Kickbases
+eigener Zaehlung, nicht aus dem Hochzaehlen der Archivzeilen. Bis zum
+12.10. wurde sie gezaehlt (letzter endgueltiger Spieltag + 1), und das ist
+genau einmal ausgefallenen Laeufen zum Opfer gefallen: der endgueltige
+Montagslauf fuer Spieltag 4 fiel am 05.10. in einen GitHub-Actions-Ausfall,
+Spieltag 4 stand nur vorlaeufig im Archiv, die Filterung auf endgueltige
+Zeilen hat ihn uebersehen, der naechste Lauf kam wieder auf 4 - und hat
+Spieltag 5 in die Zeilen von Spieltag 4 geschrieben, inklusive einer
+Einsatzzeit-Differenz ueber zwei Spieltage. Eine gezaehlte Nummer ist nur
+so gut wie die Lueckenlosigkeit der Laeufe, eine gelesene nicht.
 
 Woher die Saisonpunkte kommen:
   - Fuer die eigenen 13 Kaderspieler direkt aus data/squad.json (Feld p).
@@ -91,6 +104,14 @@ Optional: ARCHIVE_FORCE=1  (Zeitfenster ignorieren, fuer manuelle Laeufe)
                              Kickbase "sec" nur als Gesamtsumme herausgibt,
                              nicht pro Spieltag. Ab Spieltag 3 ist es ueber
                              den normalen Wochenlauf wieder exakt.)
+          REBUILD_POINTS=4,5  (Reparatur genannter Spieltage: rechnet
+                             season_points, matchday_points und den Schnitt
+                             dieser Spieltage neu aus "ph", legt fehlende
+                             Zeilen an und LEERT die beiden Sekundenspalten
+                             dieser Spieltage, weil die aus "sec" nicht
+                             rekonstruierbar sind. owner und final bleiben
+                             stehen. "all" nimmt alle Spieltage. Gebaut fuer
+                             den Schaden vom 12.10., siehe dort.)
           FIX_PH_ORDER=1    (Einmalkorrektur: der erste BACKFILL_ALL-Lauf
                              hat "ph" in der falschen Reihenfolge gelesen
                              und dadurch Spieltag 1 und 2 vertauscht -
@@ -395,21 +416,52 @@ def last_points_by_id(rows):
     return last, count
 
 
-def last_seconds_by_id(rows):
-    """Letzte bekannte season_seconds je player_id, unabhaengig von nr -
-    dasselbe Prinzip wie last_points_by_id, nur fuer die Einsatzsekunden."""
-    last = {}
-    for r in sorted(rows, key=lambda r: int(r["nr"]) if str(r.get("nr", "")).isdigit() else 0):
+def _nr_of(row):
+    nr = str(row.get("nr", ""))
+    return int(nr) if nr.isdigit() else 0
+
+
+def last_value_by_id(rows, field, before_nr=None):
+    """Letzter archivierter Wert einer Spalte je player_id, ZUSAMMEN MIT der
+    Spieltagsnummer, aus der er stammt. Die Nummer ist der eigentliche Punkt:
+    eine Differenz darf nur gegen den direkten Vorspieltag gebildet werden,
+    sonst steckt mehr als ein Spieltag in der Zahl (siehe build_row). Mit
+    before_nr zaehlen nur Spieltage echt davor.
+
+    Vorlaeufige Zeilen zaehlen hier bewusst mit: eine vorlaeufige Zeile fuer
+    nr-1 ist ein besserer Vergleichsstand als eine endgueltige von vor drei
+    Wochen. Genau diese Filterung (only_final) war die Ursache des
+    Spieltag-4/5-Fehlers vom 12.10."""
+    out = {}
+    for r in sorted(rows, key=_nr_of):
+        nr_r = _nr_of(r)
+        if before_nr is not None and nr_r >= before_nr:
+            continue
         pid = r.get("player_id")
         if not pid:
             continue
-        try:
-            sec = float(r["season_seconds"])
-        except (KeyError, TypeError, ValueError):
-            sec = None
-        if sec is not None:
-            last[pid] = sec
-    return last
+        v = _numf(r.get(field))
+        if v is not None:
+            out[pid] = (v, nr_r)
+    return out
+
+
+def matchday_number_from_ph(pool_points):
+    """Kickbases eigene Spieltagszaehlung, abgelesen statt hochgezaehlt.
+
+    "ph" enthaelt genau einen Eintrag je bisher gespieltem Spieltag dieser
+    Saison - die Laenge der Liste IST damit die aktuelle Spieltagsnummer.
+    Genommen wird das Maximum ueber alle abgefragten Spieler, weil ein
+    gerade erst in die Liga gewechselter Spieler eine kuerzere Liste haben
+    kann. Gibt (nummer, wie viele Spieler diese Laenge haben, wie viele
+    Spieler ueberhaupt eine Historie geliefert haben) zurueck, oder
+    (None, 0, 0) wenn nichts abrufbar war."""
+    lengths = [len(info.get("ph") or []) for info in pool_points.values()]
+    lengths = [n for n in lengths if n > 0]
+    if not lengths:
+        return None, 0, 0
+    best = max(lengths)
+    return best, sum(1 for n in lengths if n == best), len(lengths)
 
 
 def num(v):
@@ -754,6 +806,172 @@ def fix_ph_order(hist_p):
     return hist_p, changed
 
 
+def parse_rebuild_targets(raw):
+    """REBUILD_POINTS liest eine ausdrueckliche Spieltagsliste ("4,5") oder
+    "all". Bewusst keine Automatik: dieser Modus ueberschreibt vorhandene
+    Zahlen, da soll dastehen, welche."""
+    raw = (raw or "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("all", "alle"):
+        return "all"
+    out = sorted({int(x) for x in raw.replace(" ", "").split(",") if x.isdigit()})
+    return out or None
+
+
+def rebuild_points_matchdays(repo, token, league, squad_players, hist_p,
+                             kb_email, kb_password, targets, dry):
+    """Rechnet Punkte und Schnitt genannter Spieltage neu aus Kickbases
+    eigener Punktehistorie ("ph") und raeumt dabei die Einsatzsekunden
+    dieser Spieltage weg.
+
+    Gebaut fuer den Schaden vom 12.10.: dort stand in den Zeilen von
+    Spieltag 4 die Saisonsumme NACH Spieltag 5, eine Sekunden-Differenz
+    ueber zwei Spieltage, und Spieltag 5 fehlte komplett. Aus "ph" lassen
+    sich season_points, matchday_points und der Schnitt fuer jeden Spieltag
+    exakt wiederherstellen, auch rueckwirkend.
+
+    Was NICHT wiederherstellbar ist: die Einsatzsekunden je Spieltag.
+    Kickbase gibt "sec" nur als Saisonsumme heraus, die Aufteilung lebte
+    allein von der Differenz zweier Archivstaende - und der Stand vom Ende
+    des betroffenen Spieltags wurde ueberschrieben. Beide Sekundenspalten
+    werden fuer die genannten Spieltage deshalb geleert, statt eine falsche
+    Zahl stehen zu lassen.
+
+    Owner und final bleiben, wie sie sind. Fehlende Zeilen werden angelegt
+    (Besitzer aus dem aktuellen Stand, final = endgueltig)."""
+    if not targets:
+        print("REBUILD_POINTS: keine Spieltage angegeben (z.B. REBUILD_POINTS=4,5).")
+        return
+
+    players_raw = gh_read(repo, token, "data/players.json")
+    pool = json.loads(players_raw).get("players") or [] if players_raw else []
+    pool_by_id = {str(p.get("i")): p for p in pool if p.get("i")}
+    squad_by_id = {str(p.get("i")): p for p in squad_players}
+    base_by_id = {**pool_by_id, **squad_by_id}
+    all_ids = sorted(set(base_by_id) | {r.get("player_id") for r in hist_p if r.get("player_id")})
+
+    lid = str((league.get("league") or {}).get("i") or "")
+    if not (lid and kb_email and kb_password):
+        print("Liga-ID oder Kickbase-Zugangsdaten fehlen, Reparatur nicht moeglich.")
+        return
+
+    print(f"REBUILD_POINTS {targets}: {len(all_ids)} Spieler, Login bei Kickbase...")
+    kb_session = kb_login(kb_email, kb_password)
+    if not kb_session:
+        print("Login fehlgeschlagen, Reparatur abgebrochen.")
+        return
+    detail, failed = kb_fetch_pool_points(kb_session, lid, all_ids)
+    if failed:
+        print(f"  {len(failed)} Spieler ohne Antwort, deren Zeilen bleiben unveraendert.")
+
+    my_manager_name = ((league.get("my_identity") or {}).get("manager_name") or "ich")
+    stamp_by_nr, final_by_nr = {}, {}
+    for r in hist_p:
+        nr_r = str(r.get("nr"))
+        if nr_r not in stamp_by_nr and r.get("archived_at"):
+            stamp_by_nr[nr_r] = r["archived_at"]
+        if nr_r not in final_by_nr and r.get("final"):
+            final_by_nr[nr_r] = r["final"]
+    now_stamp = datetime.now(TZ).isoformat(timespec="seconds")
+
+    rows_by_key = {(str(r.get("nr")), r.get("player_id")): r for r in hist_p}
+    wanted = (sorted({_nr_of(r) for r in hist_p if _nr_of(r)}
+                     | {i + 1 for info in detail.values()
+                        for i in range(len(info.get("ph") or []))})
+              if targets == "all" else list(targets))
+
+    updated = created = 0
+    new_rows = []
+    for pid in all_ids:
+        info = detail.get(pid)
+        if not info:
+            continue
+        # "ph" kommt neuester Spieltag zuerst, umgedreht ist Index 0 der
+        # erste Spieltag (siehe backfill_all_matchdays).
+        ph = list(reversed(info.get("ph") or []))
+        if not ph:
+            continue
+        base = base_by_id.get(pid) or {}
+        for nr_i in wanted:
+            if nr_i < 1 or nr_i > len(ph):
+                continue  # dieser Spieler hat fuer den Spieltag keine Historie
+            cum = 0.0
+            for entry in ph[:nr_i]:
+                if entry.get("hp") and entry.get("p") is not None:
+                    cum += entry["p"]
+            last_entry = ph[nr_i - 1]
+            md_pts = (last_entry["p"] if last_entry.get("hp")
+                      and last_entry.get("p") is not None else 0)
+            row = rows_by_key.get((str(nr_i), pid))
+            if row is None:
+                mv = num(base.get("mv"))
+                sq = squad_by_id.get(pid)
+                row = {
+                    "nr": nr_i,
+                    "archived_at": stamp_by_nr.get(str(nr_i), now_stamp),
+                    "player_id": pid,
+                    "player": base.get("name") or base.get("n"),
+                    "position": base.get("position_text"),
+                    "team": base.get("team") or base.get("tn"),
+                    "market_value": int(mv) if mv is not None else "",
+                    "prob": base.get("prob", ""),
+                    "status": base.get("status_text", ""),
+                    "acquired": (sq or {}).get("acquired", ""),
+                    "purchase_price": int(sq["purchase_price"])
+                    if sq and num(sq.get("purchase_price")) is not None else "",
+                    "owner": (my_manager_name if pid in squad_by_id
+                              else (base.get("owner_name") or "")),
+                    "final": final_by_nr.get(str(nr_i), FINAL_MARK),
+                }
+                new_rows.append(row)
+                created += 1
+            else:
+                updated += 1
+            mv_row = _numf(row.get("market_value"))
+            if mv_row is None:
+                mv_row = num(base.get("mv"))
+            row["season_points"] = int(cum)
+            row["matchday_points"] = int(md_pts)
+            row["avg_matchday_points"] = round(cum / nr_i, 1)
+            row["matchday_points_per_mio"] = (round(md_pts / (mv_row / 1_000_000), 1)
+                                              if mv_row else "")
+            # Einsatzsekunden: fuer den AKTUELLSTEN Spieltag beschreibt die
+            # heutige Saisonsumme "sec" genau diesen Stand, die darf also
+            # gesetzt werden - und rettet damit die Minuten des NAECHSTEN
+            # Spieltags, der sonst wieder ohne Vergleichsstand dastuende.
+            # Fuer aeltere reparierte Spieltage gibt es keine Quelle (siehe
+            # Docstring), da bleibt beides leer statt falsch.
+            sec_now = num(info.get("sec"))
+            row["season_seconds"] = (int(sec_now) if nr_i == len(ph)
+                                     and sec_now is not None else "")
+            row["matchday_seconds"] = ""
+
+    if not updated and not created:
+        print("Nichts zu tun, keine passenden Zeilen gefunden.")
+        return
+
+    all_rows = sorted(hist_p + new_rows, key=lambda r: (_nr_of(r), str(r.get("player_id"))))
+    csv_p = render_csv(PLAYER_FIELDS, all_rows)
+    print(f"\nSpieltage {wanted}: {updated} Zeilen neu berechnet, {created} neu angelegt, "
+          f"CSV jetzt {len(all_rows)} Zeilen / {len(csv_p)} Zeichen")
+    print("  Die Einsatzsekunden dieser Spieltage sind geleert, sie sind aus "
+          "'sec' nicht rekonstruierbar.")
+
+    if dry:
+        print("\nDRY_RUN, nichts geschrieben. Vorschau:")
+        probe = [r for r in all_rows if _nr_of(r) in (wanted if wanted else [])][:5]
+        print(render_csv(PLAYER_FIELDS, probe))
+        return
+
+    good, err = gh_put(repo, token, "data/history_players.csv", csv_p,
+                       f"Reparatur: Spieltage {wanted} aus ph neu berechnet")
+    print(f"  {'OK  ' if good else 'FAIL'} data/history_players.csv" +
+          (f" - {err}" if err else ""))
+    if not good:
+        sys.exit("Reparatur nicht geschrieben.")
+
+
 def run_fix_ph_order(repo, token, hist_p, dry):
     fixed, changed = fix_ph_order(hist_p)
     if not changed:
@@ -796,6 +1014,7 @@ def main():
         skip_change_check = False
     backfill_all = os.environ.get("BACKFILL_ALL") == "1"
     fix_ph = os.environ.get("FIX_PH_ORDER") == "1"
+    rebuild_points = parse_rebuild_targets(os.environ.get("REBUILD_POINTS"))
     provisional = os.environ.get("PROVISIONAL") == "1"
     if not (repo and token):
         sys.exit("DATA_REPO und DATA_TOKEN muessen gesetzt sein.")
@@ -807,7 +1026,7 @@ def main():
         return
 
     now_local = datetime.now(TZ)
-    if not force and not backfill_all:
+    if not force and not backfill_all and not rebuild_points:
         if provisional:
             # Deckt das ganze moegliche Spieltag-Fenster ab (Fr 18 Uhr bis
             # Di 4 Uhr), weil Anstosszeiten von Spieltag zu Spieltag
@@ -863,20 +1082,26 @@ def main():
 
     hist_p = parse_csv(gh_read(repo, token, "data/history_players.csv"), PLAYER_FIELDS)
     hist_l = parse_csv(gh_read(repo, token, "data/history_league.csv"), LEAGUE_FIELDS)
-    # Baseline fuer den Punkte-Diff ist IMMER der letzte ENDGUELTIGE Stand,
-    # nie eine vorlaeufige Zeile - sonst wuerde ein zweiter PROVISIONAL-Lauf
-    # am selben Spieltag (weiteres Spiel gefolgt) faelschlich "kein neuer
-    # Spieltag" sagen, sobald die vorlaeufigen Zahlen zufaellig schon
-    # stimmten, und der Montag-Lauf wuerde die eigene vorlaeufige Zeile nie
-    # gegen sich selbst diffen.
+    # Drei verschiedene Fragen, drei verschiedene Staende - genau das war
+    # vorher in einem Topf und die Ursache des Fehlers vom 12.10.:
+    #
+    #   1. "Gibt es ueberhaupt etwas Neues zu schreiben?" -> gegen den
+    #      letzten ENDGUELTIGEN Stand. Nur so wird eine vorlaeufige Zeile am
+    #      Montag noch auf endgueltig hochgestuft, auch wenn sich seit dem
+    #      vorlaeufigen Lauf keine Punktzahl mehr geaendert hat.
+    #   2. "Welcher Spieltag ist das?" -> aus "ph" gelesen, weiter unten.
+    #   3. "Wogegen wird die Differenz gebildet?" -> gegen den direkten
+    #      Vorspieltag, vorlaeufige Zeilen eingeschlossen, ebenfalls unten.
+    last_archived_nr = last_nr(hist_p)      # inkl. vorlaeufig, fuer die Lueckenwarnung
     final_p = only_final(hist_p)
     final_l = only_final(hist_l)
-    prev_nr = last_nr(final_p)
-    prev_pts_by_id, archived_count = last_points_by_id(final_p)
-    prev_secs_by_id = last_seconds_by_id(final_p)
-    prev_mgr = snapshot(final_l, last_nr(final_l), "manager", "season_points")
+    prev_final_nr = last_nr(final_p)
+    final_pts_by_id, _ = last_points_by_id(final_p)
+    final_mgr = snapshot(final_l, last_nr(final_l), "manager", "season_points")
+    _, archived_count = last_points_by_id(hist_p)
     provisional_pending = [r for r in hist_p if is_provisional(r)]
-    print(f"Bisher archiviert: {prev_nr} endgueltige Spieltage, "
+    print(f"Bisher archiviert: bis Spieltag {last_archived_nr} "
+          f"(endgueltig bis {prev_final_nr}), "
           f"{len(hist_p)} Spielerzeilen, {len(hist_l)} Managerzeilen"
           + (f", davon {len(provisional_pending)} noch vorlaeufig fuer "
              f"Spieltag {provisional_pending[0]['nr']}" if provisional_pending else ""))
@@ -886,33 +1111,39 @@ def main():
                                kb_email, kb_password, dry)
         return
 
+    if rebuild_points:
+        rebuild_points_matchdays(repo, token, league, squad_players, hist_p,
+                                 kb_email, kb_password, rebuild_points, dry)
+        return
+
     # Kein neuer Spieltag? Dann nicht anhaengen, und schon gar nicht bei
     # Kickbase einloggen und 449 Spieler abfragen. Waehrend einer
     # Laenderspielpause aendert sich keine einzige Saisonpunktzahl, und ein
     # Archiv mit Leerzeilen waere schlimmer als eine Luecke. Die Pruefung
     # laeuft bewusst nur auf dem Kader (schon geladen, kostenlos).
-    if prev_nr and not skip_change_check:
-        squad_prev = {str(p.get("i")): prev_pts_by_id[str(p.get("i"))]
-                      for p in squad_players if str(p.get("i")) in prev_pts_by_id}
+    if prev_final_nr and not skip_change_check:
+        squad_prev = {str(p.get("i")): final_pts_by_id[str(p.get("i"))]
+                      for p in squad_players if str(p.get("i")) in final_pts_by_id}
         changed = [p for p in squad_players
                    if num(p.get("p")) is not None
                    and str(p.get("i")) in squad_prev
                    and abs(num(p["p"]) - squad_prev[str(p.get("i"))]) > 0.001]
         mgr_changed = any(
-            num(u.get("sp")) is not None and u.get("n") in prev_mgr
-            and abs(num(u["sp"]) - prev_mgr[u["n"]]) > 0.001
+            num(u.get("sp")) is not None and u.get("n") in final_mgr
+            and abs(num(u["sp"]) - final_mgr[u["n"]]) > 0.001
             for u in ranking
         )
         if not changed and not mgr_changed:
-            print("Keine einzige Punktzahl hat sich seit dem letzten Archiv "
-                  "geaendert. Es wurde kein Spieltag gespielt, nichts angehaengt.")
+            print("Keine einzige Punktzahl hat sich seit dem letzten "
+                  "endgueltigen Archiv geaendert. Es wurde kein Spieltag "
+                  "gespielt, nichts angehaengt.")
             return
-        print(f"{len(changed)} Kaderspieler mit veraenderter Punktzahl seit Spieltag {prev_nr}")
+        print(f"{len(changed)} Kaderspieler mit veraenderter Punktzahl seit "
+              f"Spieltag {prev_final_nr}")
     elif skip_change_check:
         print("TESTLAUF: Spieltag-Pruefung uebersprungen (kein echter Spieltag). "
               "Login und Pool-Abfrage laufen live, DRY_RUN verhindert das Schreiben.")
 
-    nr = prev_nr + 1
     stamp = now_local.isoformat(timespec="seconds")
 
     # ---- Punktequelle je Spieler zusammenstellen ----
@@ -971,6 +1202,50 @@ def main():
               "Kader und Pool bleiben diese Woche ohne live geholte Saisonpunkte "
               "(Kader faellt auf squad.json zurueck).")
 
+    # ---- Spieltagsnummer: gelesen, nicht gezaehlt ----
+    # Frueher stand hier nr = (letzter ENDGUELTIGER Spieltag) + 1. Das ist am
+    # 12.10. krachend schiefgegangen: der endgueltige Montagslauf fuer
+    # Spieltag 4 fiel am 05.10. in den GitHub-Actions-Ausfall, im Archiv
+    # stand Spieltag 4 also nur vorlaeufig. only_final() hat diese Zeilen
+    # weggefiltert, der Lauf kam auf 3+1=4 und hat Spieltag 5 in die Zeilen
+    # von Spieltag 4 geschrieben - mit einer Sekunden-Differenz ueber zwei
+    # Spieltage (Vidovic 167 Minuten, Hansen 161). Eine gezaehlte Nummer ist
+    # nur so verlaesslich wie die Lueckenlosigkeit der Laeufe, und die ist
+    # nicht garantiert. "ph" dagegen hat genau einen Eintrag je bisher
+    # gespieltem Spieltag, das IST Kickbases eigene Zaehlung.
+    nr, agree, seen = matchday_number_from_ph(pool_points)
+    if nr is None:
+        sys.exit(
+            "Spieltagsnummer nicht bestimmbar: keine Punktehistorie ('ph') "
+            "abrufbar, weil Login oder Spielerabfrage fehlgeschlagen sind. "
+            "Es wird nichts archiviert - eine geratene Nummer wuerde einen "
+            "fremden Spieltag ueberschreiben, und genau das war der Fehler "
+            "vom 12.10. Der naechste Lauf holt es nach, die Punkte liefert "
+            "'ph' ohnehin rueckwirkend exakt.")
+    print(f"Spieltag laut Kickbase-Punktehistorie: {nr} "
+          f"({agree} von {seen} abgefragten Spielern mit dieser Laenge)")
+
+    if last_archived_nr and nr > last_archived_nr + 1:
+        fehlend = ",".join(str(x) for x in range(last_archived_nr + 1, nr))
+        print(f"  ACHTUNG: Spieltag {fehlend} fehlt im Archiv (Lauf ausgefallen). "
+              f"Dieser Lauf schreibt NUR Spieltag {nr} und verschmilzt nichts: "
+              "die Punkte kommen exakt aus 'ph', die Einsatzsekunden bleiben "
+              "leer, weil der Vergleichsstand vom direkten Vorspieltag fehlt. "
+              f"Das Fehlende danach mit REBUILD_POINTS={fehlend} nachziehen.")
+    elif nr <= last_archived_nr:
+        print(f"  Spieltag {nr} ist schon archiviert, die vorhandene Zeile "
+              "wird ersetzt (normal bei einem zweiten Lauf am selben Spieltag).")
+
+    # ---- Vergleichsstand fuer die Differenzen ----
+    # Nur Zeilen von ECHT frueheren Spieltagen, und gebildet wird eine
+    # Differenz nur, wenn der Vergleichsstand genau von nr-1 stammt (siehe
+    # build_row). Sonst bleibt die Spalte leer, statt die Summe mehrerer
+    # Spieltage vorzutaeuschen - lieber leer als falsch, wie beim Rest des
+    # Archivs auch.
+    prev_pts_by_id = last_value_by_id(hist_p, "season_points", before_nr=nr)
+    prev_secs_by_id = last_value_by_id(hist_p, "season_seconds", before_nr=nr)
+    prev_mgr = snapshot(hist_l, nr - 1, "manager", "season_points")
+
     def build_row(pid, base, is_squad):
         # squad.json (base) ist nur noch der Fallback: der Live-Aufruf oben
         # deckt jetzt Kader und Pool gleich ab, dieselbe Quelle fuer alle.
@@ -1002,21 +1277,34 @@ def main():
             elif exact.get("hp") is False:
                 md = 0
         if md is None and season is not None:
-            if pid in prev_pts_by_id:
-                md = season - prev_pts_by_id[pid]
+            prev = prev_pts_by_id.get(pid)
+            if prev and prev[1] == nr - 1:
+                # Differenz NUR gegen den direkten Vorspieltag. Liegt der
+                # letzte archivierte Stand weiter zurueck (ausgefallener
+                # Lauf), steckten frueher mehrere Spieltage in dieser einen
+                # Zahl - jetzt bleibt sie lieber leer.
+                md = season - prev[0]
             elif pid not in archived_count and ap is not None and abs(season - ap) < 0.001:
                 # p == ap heisst: genau ein Spieltag gespielt (fuer diesen
                 # Spieler die allererste Archivzeile), die Saisonsumme IST
                 # der Spieltagswert. Kein Schaetzen, sondern ablesbar.
                 md = season
-        cnt = archived_count.get(pid, 0) + (1 if season is not None else 0)
-        avg = round(season / cnt, 1) if season is not None and cnt else ""
-        # Einsatzsekunden: exakte Differenz zur letzten bekannten Summe, wie
-        # bei den Punkten frueher auch (bevor "ph" gefunden wurde). Fuer die
-        # allererste Archivzeile eines Spielers gibt es keinen Kurzschluss
-        # wie bei den Punkten (kein "ap"-Aequivalent fuer Sekunden), die
-        # bleibt also leer statt geschaetzt.
-        md_sec = sec - prev_secs_by_id[pid] if (sec is not None and pid in prev_secs_by_id) else None
+        # Schnitt gegen die Spieltagsnummer, nicht gegen die Anzahl
+        # vorhandener Archivzeilen: nach Spieltag nr sind nr Spieltage
+        # gespielt, egal wie oft dieser Spieler archiviert wurde. So rechnet
+        # es backfill_all_matchdays auch, vorher liefen die beiden
+        # auseinander, sobald ein Lauf fehlte.
+        avg = round(season / nr, 1) if season is not None and nr else ""
+        # Einsatzsekunden: exakte Differenz zum direkten Vorspieltag. Fehlt
+        # der (erste Zeile des Spielers, oder ein Spieltag dazwischen fehlt
+        # im Archiv), bleibt die Spalte leer. Ein ph-Aequivalent gibt es
+        # hier nicht, "sec" liefert Kickbase nur als Saisonsumme, deshalb
+        # ist eine Differenz ueber mehrere Spieltage nicht reparierbar und
+        # darf gar nicht erst entstehen.
+        prev_sec = prev_secs_by_id.get(pid)
+        md_sec = (sec - prev_sec[0]
+                  if (sec is not None and prev_sec and prev_sec[1] == nr - 1)
+                  else None)
         sq = squad_by_id.get(pid)
         return {
             "nr": nr,
