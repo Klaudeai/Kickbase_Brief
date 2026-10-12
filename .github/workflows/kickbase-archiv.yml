@@ -64,10 +64,9 @@ on:
         type: boolean
         default: false
       rebuild_points:
-        description: "Reparatur: Spieltage neu aus ph rechnen, z.B. 4,5"
+        description: "Reparatur: diese Spieltage neu aus ph rechnen, z.B. 4,5 (leert deren Einsatzzeiten). Leer lassen = aus"
         type: string
-        default: ""k
-
+        default: ""
 
 # Eigene Gruppe: das Archiv soll weder den Dump blockieren noch von ihm
 # blockiert werden.
@@ -103,5 +102,4 @@ jobs:
           BACKFILL_ALL: ${{ inputs.backfill_all && '1' || '' }}
           FIX_PH_ORDER: ${{ inputs.fix_ph_order && '1' || '' }}
           REBUILD_POINTS: ${{ inputs.rebuild_points }}
-
         run: python kickbase_history.py
