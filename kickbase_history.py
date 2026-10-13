@@ -121,6 +121,11 @@ Optional: ARCHIVE_FORCE=1  (Zeitfenster ignorieren, fuer manuelle Laeufe)
                              Zahlen, kein neuer Kickbase-Aufruf. Idempotent,
                              ein zweiter Lauf erkennt selbst, dass schon
                              korrigiert wurde, und tut nichts.)
+          REPAIR_1210=1     (Einmalreparatur der Archivschaeden vom 12.10.,
+                             die REBUILD_POINTS nicht abdeckt: Managerzeilen
+                             Spieltag 4, Manager-Spieltagspunkte Spieltag 5,
+                             owner Spieltag 4, final-Markierung 4/5. Siehe
+                             run_repair_1210(). Idempotent.)
 
           Mit TEST_SKIP_CHANGE_CHECK=1 + DRY_RUN=1 (die "Testlauf"-Checkbox
           im Workflow) gibt der allererste abgefragte Pool-Spieler zusaetzlich
@@ -136,7 +141,7 @@ import json
 import os
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import requests
@@ -972,6 +977,69 @@ def rebuild_points_matchdays(repo, token, league, squad_players, hist_p,
         sys.exit("Reparatur nicht geschrieben.")
 
 
+def run_repair_1210(repo, token, dry):
+    """Einmalreparatur der Archivschaeden rund um den 12.10.
+
+    REBUILD_POINTS hat am 12.10. nur history_players.csv korrigiert. Uebrig:
+      - history_league.csv, Spieltag 4: die Zeilen zeigen den Stand NACH
+        Spieltag 5 (geschrieben vom alten, gezaehlten nr), die
+        Spieltagspunkte darin sind die Summe aus zwei Spieltagen. Nicht
+        rekonstruierbar, Kickbase liefert keine Managerpunkte je Spieltag,
+        deshalb geloescht.
+      - history_league.csv, Spieltag 5: matchday_points sind die Differenz
+        zur kaputten Spieltag-4-Zeile, also nur Punktekorrekturen (15, -30,
+        -77), deshalb geleert. season_points/rank/team_value stimmen.
+      - history_players.csv, Spieltag 4: owner ist unbrauchbar (Kai mit 30
+        Spielern, ein "ich"), deshalb geleert, lieber leer als falsch.
+      - Spieltag 4 und 5 standen nur vorlaeufig. Die Punkte stammen exakt
+        aus "ph" und liegen mehr als eine Woche zurueck, also final = ja.
+    Idempotent: ein zweiter Lauf findet nichts mehr zu tun."""
+    hist_p = parse_csv(gh_read(repo, token, "data/history_players.csv"), PLAYER_FIELDS)
+    hist_l = parse_csv(gh_read(repo, token, "data/history_league.csv"), LEAGUE_FIELDS)
+    if not hist_p or not hist_l:
+        sys.exit("Archiv nicht lesbar, Reparatur abgebrochen.")
+
+    new_l = [r for r in hist_l if str(r.get("nr")) != "4"]
+    deleted_l = len(hist_l) - len(new_l)
+    cleared_md = cleared_owner = finalized = 0
+    for r in new_l:
+        if str(r.get("nr")) == "5":
+            if r.get("matchday_points") not in ("", None):
+                r["matchday_points"] = ""
+                cleared_md += 1
+            if is_provisional(r):
+                r["final"] = FINAL_MARK
+                finalized += 1
+    for r in hist_p:
+        nr_r = str(r.get("nr"))
+        if nr_r == "4" and r.get("owner"):
+            r["owner"] = ""
+            cleared_owner += 1
+        if nr_r in ("4", "5") and is_provisional(r):
+            r["final"] = FINAL_MARK
+            finalized += 1
+
+    print(f"REPAIR_1210: {deleted_l} Managerzeilen Spieltag 4 geloescht, "
+          f"{cleared_md} Spieltagspunkte Spieltag 5 geleert, "
+          f"{cleared_owner} owner Spieltag 4 geleert, "
+          f"{finalized} Zeilen auf final gesetzt")
+    if not (deleted_l or cleared_md or cleared_owner or finalized):
+        print("Nichts zu tun, schon repariert.")
+        return
+    if dry:
+        print("DRY_RUN, nichts geschrieben.")
+        return
+    ok = True
+    for path, content in (("data/history_players.csv", render_csv(PLAYER_FIELDS, hist_p)),
+                          ("data/history_league.csv", render_csv(LEAGUE_FIELDS, new_l))):
+        good, err = gh_put(repo, token, path, content,
+                           "Reparatur Archiv Spieltag 4/5 (12.10.)")
+        print(f"  {'OK  ' if good else 'FAIL'} {path}" + (f" - {err}" if err else ""))
+        ok = ok and good
+    if not ok:
+        sys.exit("Reparatur nicht vollstaendig geschrieben.")
+
+
 def run_fix_ph_order(repo, token, hist_p, dry):
     fixed, changed = fix_ph_order(hist_p)
     if not changed:
@@ -1016,6 +1084,7 @@ def main():
     fix_ph = os.environ.get("FIX_PH_ORDER") == "1"
     rebuild_points = parse_rebuild_targets(os.environ.get("REBUILD_POINTS"))
     provisional = os.environ.get("PROVISIONAL") == "1"
+    repair_1210 = os.environ.get("REPAIR_1210") == "1"
     if not (repo and token):
         sys.exit("DATA_REPO und DATA_TOKEN muessen gesetzt sein.")
 
@@ -1023,6 +1092,11 @@ def main():
         # Reine CSV-Korrektur, kein Zeitfenster, kein Kickbase-Login noetig.
         hist_p = parse_csv(gh_read(repo, token, "data/history_players.csv"), PLAYER_FIELDS)
         run_fix_ph_order(repo, token, hist_p, dry)
+        return
+
+    if repair_1210:
+        # Ebenfalls reine CSV-Korrektur, siehe run_repair_1210().
+        run_repair_1210(repo, token, dry)
         return
 
     now_local = datetime.now(TZ)
@@ -1045,11 +1119,21 @@ def main():
                       f"Spieltag-Fensters (Fr 18 Uhr bis Di 4 Uhr). Nichts zu tun.")
                 return
         else:
-            # Der Workflow feuert wegen der Zeitumstellung zweimal; nur die
-            # Variante, die in Deutschland auf Montag 23 Uhr faellt, arbeitet.
-            if now_local.weekday() != 0 or now_local.hour != 23:
+            # Fenster Montag 23 Uhr bis Dienstag 18 Uhr statt nur Montag
+            # 23 Uhr: GitHub startet geplante Laeufe oft Stunden zu spaet oder
+            # gar nicht (der Mo-22:00-Lauf am 12.10. kam erst Di 03:41). Mit
+            # dem starren Fenster wurde seit Spieltag 3 kein Spieltag mehr
+            # endgueltig, das war die Ursache des Spieltag-4/5-Schadens.
+            # Zusaetzlich startet jeder Volllauf diesen Lauf als Nachholer
+            # (Job "archiv-nachholen" in kickbase-full.yml), es reicht also,
+            # wenn IRGENDEIN Lauf ins Fenster faellt. Ende 18 Uhr, weil
+            # Dienstagsspiele einer englischen Woche fruehestens 18:30
+            # anstossen. Mehrfache Laeufe im Fenster sind harmlos: nach dem
+            # ersten findet die Aenderungspruefung unten nichts Neues mehr.
+            wd, h = now_local.weekday(), now_local.hour
+            if not ((wd == 0 and h >= 23) or (wd == 1 and h < 18)):
                 print(f"Ortszeit {now_local:%A %H:%M}, ausserhalb des Fensters "
-                      f"(Montag 23 Uhr). Nichts zu tun.")
+                      f"(Montag 23 Uhr bis Dienstag 18 Uhr). Nichts zu tun.")
                 return
     print(f"Ortszeit {now_local:%A, %d.%m.%Y %H:%M}"
           + (" (PROVISIONAL)" if provisional else ""))
@@ -1121,22 +1205,35 @@ def main():
     # Laenderspielpause aendert sich keine einzige Saisonpunktzahl, und ein
     # Archiv mit Leerzeilen waere schlimmer als eine Luecke. Die Pruefung
     # laeuft bewusst nur auf dem Kader (schon geladen, kostenlos).
+    #
+    # Vorlaeufige Laeufe vergleichen gegen den letzten archivierten Stand
+    # INKLUSIVE vorlaeufiger Zeilen. Vorher sah jeder Wochenendlauf eine
+    # "Aenderung" gegen den alten endgueltigen Stand, loggte sich ein, fragte
+    # 465 Spieler ab und schrieb neu, auch in der Laenderspielpause (so
+    # entstand am 13.10. die Spieltag-5-Zeile aus reinen Punktekorrekturen).
+    # Der endgueltige Lauf vergleicht weiter gegen den letzten endgueltigen
+    # Stand, nur so wird eine vorlaeufige Zeile noch hochgestuft.
+    if provisional:
+        base_pts_by_id, _ = last_points_by_id(hist_p)
+        base_mgr = snapshot(hist_l, last_nr(hist_l), "manager", "season_points")
+    else:
+        base_pts_by_id, base_mgr = final_pts_by_id, final_mgr
     if prev_final_nr and not skip_change_check:
-        squad_prev = {str(p.get("i")): final_pts_by_id[str(p.get("i"))]
-                      for p in squad_players if str(p.get("i")) in final_pts_by_id}
+        squad_prev = {str(p.get("i")): base_pts_by_id[str(p.get("i"))]
+                      for p in squad_players if str(p.get("i")) in base_pts_by_id}
         changed = [p for p in squad_players
                    if num(p.get("p")) is not None
                    and str(p.get("i")) in squad_prev
                    and abs(num(p["p"]) - squad_prev[str(p.get("i"))]) > 0.001]
         mgr_changed = any(
-            num(u.get("sp")) is not None and u.get("n") in final_mgr
-            and abs(num(u["sp"]) - final_mgr[u["n"]]) > 0.001
+            num(u.get("sp")) is not None and u.get("n") in base_mgr
+            and abs(num(u["sp"]) - base_mgr[u["n"]]) > 0.001
             for u in ranking
         )
         if not changed and not mgr_changed:
             print("Keine einzige Punktzahl hat sich seit dem letzten "
-                  "endgueltigen Archiv geaendert. Es wurde kein Spieltag "
-                  "gespielt, nichts angehaengt.")
+                  + ("archivierten" if provisional else "endgueltigen")
+                  + " Stand geaendert. Nichts angehaengt.")
             return
         print(f"{len(changed)} Kaderspieler mit veraenderter Punktzahl seit "
               f"Spieltag {prev_final_nr}")
@@ -1348,11 +1445,15 @@ def main():
               f"(einzelne Abfrage fehlgeschlagen), Basisdaten trotzdem archiviert.")
 
     my_place = (league.get("league") or {}).get("pl")
+    my_uid = str((league.get("my_identity") or {}).get("user_id") or "")
     budget = num((league.get("me") or {}).get("b"))
     new_l = []
     for u in sorted(ranking, key=lambda x: x.get("spl") or 99):
         sp = num(u.get("sp"))
-        is_me = u.get("spl") == my_place
+        # Bevorzugt ueber die feste user_id (Feld i), wie im Dump seit 24.09.;
+        # spl == league.pl kann bei einem Platzwechsel auf den falschen
+        # Manager zeigen. Der Platzvergleich bleibt nur Rueckfall.
+        is_me = (str(u.get("i")) == my_uid) if my_uid else (u.get("spl") == my_place)
         md = (sp - prev_mgr[u["n"]]) if (sp is not None and u.get("n") in prev_mgr) else ""
         new_l.append({
             "nr": nr,
@@ -1374,6 +1475,13 @@ def main():
     # genau eine Zeile stehen.
     replaced_p = [r for r in hist_p if str(r.get("nr")) == str(nr)]
     replaced_l = [r for r in hist_l if str(r.get("nr")) == str(nr)]
+    if provisional and any(not is_provisional(r) for r in replaced_p + replaced_l):
+        # Ein verspaeteter Wochenendlauf (z.B. erst Di 03 Uhr) darf einen
+        # schon endgueltig archivierten Spieltag nicht auf vorlaeufig
+        # zurueckstufen.
+        print(f"  Spieltag {nr} ist bereits endgueltig archiviert, ein "
+              "vorlaeufiger Lauf ueberschreibt das nicht. Nichts geschrieben.")
+        return
     hist_p = [r for r in hist_p if str(r.get("nr")) != str(nr)]
     hist_l = [r for r in hist_l if str(r.get("nr")) != str(nr)]
     if replaced_p or replaced_l:

@@ -582,10 +582,11 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
                 "alle offenen Gebote zuschlagen (am 24.09. exakt nachgemessen: "
                 "b - Summe offener Gebote = pbaa, auf den Cent genau). Kein "
                 "\"gebundenes Kapital\" im Sinne einer Reservierung, sondern "
-                "eine Worst-Case-Vorschau. pbas ist in allen bisherigen "
-                "Messungen exakt identisch mit b, enthaelt keinen "
-                "Kreditrahmen und keine zusaetzliche Information - nicht als "
-                "Spielraum inklusive Kredit verwenden. Einzelne Gebote gibt "
+                "eine Worst-Case-Vorschau. pbas = b plus Verkaufswert aller "
+                "selbst gelisteten Spieler (je Spieler das hoehere von "
+                "Marktwert und echtem Mitspieler-Angebot, am 25.09. "
+                "nachgemessen), kommt 1:1 aus der API. Ohne eigene Listings "
+                "ist pbas gleich b. Kein Kreditrahmen enthalten. Einzelne Gebote gibt "
                 "die API nicht heraus (offers-Endpoint nur schreibend); die "
                 "Zahl offener EIGENER Gebote je Listing steht als ofc in "
                 "market.json (siehe Note dort, das ist keine Konkurrenzzahl)."
@@ -1078,7 +1079,8 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
             "(kann seither veraltet sein durch Transfers). squad_value ist "
             "die Summe der aktuellen Marktwerte aus squad.json/rivals[].squad "
             "von diesem Lauf, also der tagesaktuelle Kaderwert - nur in "
-            "Volllaeufen berechnet, im Schnelllauf fehlt das Feld."
+            "Volllaeufen berechnet, der Schnellabruf uebernimmt den Wert des "
+            "letzten Volllaufs (Stand: full_fields_fetched_at)."
         )
 
     # ---- full player pool ----
@@ -1224,6 +1226,39 @@ def get_gist_file(gist_id, token, filename):
     except Exception as e:
         print(f"  Gist-Lesen {filename} fehlgeschlagen: {e}")
     return {}
+
+
+# Felder in league.json, die nur der Volllauf berechnen kann (brauchen
+# rivals[].squad). Bis 13.10. hat jeder Schnellabruf league.json ohne sie
+# geschrieben, sie fehlten damit die meiste Zeit komplett.
+FULL_ONLY_LEAGUE_KEYS = (
+    "manager_budgets", "manager_budgets_note",
+    "bid_profiles", "bid_profiles_note", "ranking_note",
+)
+
+
+def carry_full_league_fields(league, repo, repo_token, gist_id, gist_token):
+    """Schnellabruf: Volllauf-Felder aus dem letzten league.json uebernehmen,
+    mit full_fields_fetched_at als ehrlichem Zeitstempel ihres Stands."""
+    prev_league, src = load_prev("league.json", repo, repo_token, gist_id, gist_token)
+    if not prev_league:
+        return
+    carried = []
+    for key in FULL_ONLY_LEAGUE_KEYS:
+        if key in prev_league and key not in league:
+            league[key] = prev_league[key]
+            carried.append(key)
+    prev_sv = {str(r.get("i")): r.get("squad_value")
+               for r in (prev_league.get("ranking") or [])
+               if r.get("squad_value") is not None}
+    for row in (league.get("ranking") or []):
+        if "squad_value" not in row and str(row.get("i")) in prev_sv:
+            row["squad_value"] = prev_sv[str(row.get("i"))]
+    if carried or prev_sv:
+        league["full_fields_fetched_at"] = (prev_league.get("full_fields_fetched_at")
+                                            or prev_league.get("fetched_at"))
+        print(f"  Volllauf-Felder aus letztem league.json ({src}) uebernommen, "
+              f"Stand {league['full_fields_fetched_at']}")
 
 
 def load_prev(name, repo, repo_token, gist_id, gist_token):
@@ -1968,6 +2003,22 @@ def merge_my_bids_archive(repo, token, gist_id, gist_token, open_bids,
             "resolved_note": "",
         })
 
+    # Einmalkorrektur fuer Altzeilen von vor dem 24.09.-Fix in _resolve_bid():
+    # dort konnte ein selbst gewonnenes Gebot als "verloren" mit dem eigenen
+    # Managernamen als Kaeufer landen (9 Zeilen, 15.-23.09.). Idempotent,
+    # danach findet die Schleife nichts mehr.
+    if my_manager_name:
+        for row in by_key.values():
+            if (row.get("status") == "verloren"
+                    and row.get("resolved_buyer") == my_manager_name):
+                row["status"] = "gewonnen"
+                row["resolved_buyer"] = "ich"
+                row["resolved_note"] = (
+                    "eigener Kauf im Transfer-Archiv gefunden (nachtraeglich "
+                    "korrigiert, war vor dem 24.09.-Fix als verloren archiviert)"
+                )
+                changed += 1
+
     for key, row in by_key.items():
         if key in open_keys or row.get("status") not in ("offen", "unklar"):
             continue
@@ -2095,6 +2146,12 @@ def main():
                 "team_value": ident.get("team_value"),
             })
         for r in (rivals.get("rivals") or []):
+            # rivals.json enthaelt auch Kai selbst - ohne diesen Filter stand
+            # er in manager_budgets/bid_profiles doppelt (12 Zeilen bei 11
+            # Managern, beobachtet am 12.10.).
+            if (ident.get("user_id") and str(r.get("user_id")) == str(ident["user_id"])) \
+                    or (ident.get("manager_name") and r.get("name") == ident["manager_name"]):
+                continue
             managers.append({
                 "name": r.get("name"),
                 "user_id": r.get("user_id"),
@@ -2151,6 +2208,9 @@ def main():
         else:
             print("  manager_budgets/bid_profiles uebersprungen: my_identity "
                   "oder history_players.csv (fuer Trackingbeginn) fehlt.")
+        league["full_fields_fetched_at"] = league.get("fetched_at")
+    else:
+        carry_full_league_fields(league, data_repo, data_token, gist_id, gist_token)
 
     failed = [e for e in _probe_log if not e.get("ok")]
     probe = {
@@ -2416,6 +2476,12 @@ def main():
     # feeding the briefing stale files.
     if not (gist_ok or repo_ok):
         sys.exit("Abbruch: kein Ziel erfolgreich beschrieben.")
+    # Archivfehler sollen das Actions-Log ebenfalls rot machen, statt still
+    # verloren zu gehen (bis 13.10. wurden beide Flags gesetzt, aber nie
+    # ausgewertet).
+    if not (transfer_ok and bids_ok):
+        sys.exit("Abbruch: history_transfers.csv oder history_my_bids.csv "
+                 "konnte nirgends geschrieben werden.")
 
 
 if __name__ == "__main__":

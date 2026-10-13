@@ -44,22 +44,20 @@ jobs:
             echo "run=yes" >> "$GITHUB_OUTPUT"; exit 0
           fi
 
-          H=$(TZ=Europe/Berlin date +%-H)
-          echo "Ortszeit Berlin: ${H} Uhr"
-          case "$H" in
-            7|13|22)
-              echo "Planmaessiges Fenster."
-              echo "run=yes" >> "$GITHUB_OUTPUT"; exit 0 ;;
-          esac
-
-          # Ausserhalb des Fensters normalerweise nichts tun. Ausnahme: wenn
-          # der letzte Volllauf zu lange her ist, weil GitHub die geplanten
-          # Laeufe verschluckt hat, wird hier nachgeholt. players.json wird
-          # ausschliesslich vom Volllauf geschrieben, ist also der ehrliche
-          # Zeitstempel dafuer.
+          # Frueher lief hier nur, wer exakt in der Stunde 7, 13 oder 22
+          # ankam. GitHub startet geplante Laeufe aber oft Stunden zu spaet,
+          # ein verspaeteter Lauf wurde dann verworfen (so ging z.B. der
+          # 07:05-Lauf am 13.10. verloren). Jetzt zaehlt nur: liegt der letzte
+          # Volllauf vor dem juengsten planmaessigen Termin (07:05, 13:05,
+          # 22:35 Berlin)? Dann ist er faellig, egal wie spaet GitHub startet.
+          # Die zweite Zeitzonen-Variante findet danach einen frischen
+          # Volllauf vor und tut nichts; eine zu FRUEH feuernde Variante (im
+          # Winter 21:35 statt 22:35) sieht als juengsten Termin noch 13:05,
+          # der schon erledigt ist. players.json wird ausschliesslich vom
+          # Volllauf geschrieben, ist also der ehrliche Zeitstempel dafuer.
           if [ -z "${DATA_REPO:-}" ] || [ -z "${DATA_TOKEN:-}" ]; then
-            echo "Kein DATA_REPO/DATA_TOKEN, kein Notlauf-Check moeglich."
-            echo "run=no" >> "$GITHUB_OUTPUT"; exit 0
+            echo "Kein DATA_REPO/DATA_TOKEN, Faelligkeit nicht pruefbar, laeuft."
+            echo "run=yes" >> "$GITHUB_OUTPUT"; exit 0
           fi
 
           HEAD=$(curl -fsSL \
@@ -74,13 +72,29 @@ jobs:
             echo "run=yes" >> "$GITHUB_OUTPUT"; exit 0
           fi
 
-          AGE=$(( $(date +%s) - $(date -d "$TS" +%s) ))
-          echo "Letzter Volllauf: ${TS} (vor $((AGE/3600))h)"
-          if [ "$AGE" -gt 36000 ]; then
-            echo "Aelter als 10h, Notlauf."
+          DUE=$(TS="$TS" python3 - <<'PY'
+          import os
+          from datetime import datetime, timedelta
+          from zoneinfo import ZoneInfo
+          tz = ZoneInfo("Europe/Berlin")
+          now = datetime.now(tz)
+          last = datetime.fromisoformat(os.environ["TS"].replace("Z", "+00:00"))
+          slots = []
+          for back in (0, 1):
+              d = (now - timedelta(days=back)).date()
+              for h, m in ((7, 5), (13, 5), (22, 35)):
+                  slots.append(datetime(d.year, d.month, d.day, h, m, tzinfo=tz))
+          slot = max(s for s in slots if s <= now)
+          print(f"{'yes' if last < slot else 'no'} {slot:%d.%m. %H:%M}")
+          PY
+          )
+          echo "Letzter Volllauf: ${TS}, juengster Termin: ${DUE#* }"
+          # Leeres DUE (Zeitstempel nicht parsebar) zaehlt als faellig.
+          if [ "${DUE%% *}" != "no" ]; then
+            echo "Volllauf faellig."
             echo "run=yes" >> "$GITHUB_OUTPUT"
           else
-            echo "Falsche Zeitzonen-Variante, uebersprungen."
+            echo "Fuer diesen Termin schon gelaufen, uebersprungen."
             echo "run=no" >> "$GITHUB_OUTPUT"
           fi
 
@@ -112,3 +126,35 @@ jobs:
           DATA_REPO: ${{ secrets.DATA_REPO }}
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: python kickbase_dump.py
+
+  # Nachholer fuer den endgueltigen Spieltagsarchiv-Lauf. Die eigenen
+  # Montags-Termine in kickbase-archiv.yml verschluckt GitHub immer wieder,
+  # genau daraus ist der Spieltag-4/5-Schaden entstanden. Deshalb prueft
+  # jeder Volllauf danach, ob ein endgueltiger Lauf faellig ist. Ausserhalb
+  # von Mo 23 Uhr bis Di 18 Uhr beendet sich das Skript sofort, und wenn der
+  # Spieltag schon endgueltig archiviert ist, findet es nichts Neues.
+  archiv-nachholen:
+    needs: full
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Dieselbe Gruppe wie kickbase-archiv.yml, damit nie zwei Archivlaeufe
+    # gleichzeitig dieselben CSV-Dateien schreiben.
+    concurrency:
+      group: kickbase-archiv
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Endgueltiges Archiv nachholen, falls faellig
+        env:
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+          KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
+          KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
+        run: python kickbase_history.py
