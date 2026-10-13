@@ -212,8 +212,9 @@ def only_final(rows):
 # GitHub
 # --------------------------------------------------------------------------
 
-def gh_read(repo, token, path):
+def gh_read(repo, token, path, ref=None):
     """Dateiinhalt als Text, oder None. Contents-API zuerst, dann raw.
+    Mit ref eine aeltere Version (Commit-SHA).
 
     Die Contents-API ist immer aktuell, verweigert aber Dateien ueber 1 MB.
     raw.githubusercontent kann bis zu fuenf Minuten hinterherhinken, was hier
@@ -222,7 +223,8 @@ def gh_read(repo, token, path):
                "Accept": "application/vnd.github.raw"}
     try:
         r = requests.get(f"{API}/repos/{repo}/contents/{path}",
-                         headers=headers, timeout=TIMEOUT)
+                         headers=headers, timeout=TIMEOUT,
+                         params={"ref": ref} if ref else None)
         if r.status_code == 200:
             return r.text
         if r.status_code == 404:
@@ -231,7 +233,7 @@ def gh_read(repo, token, path):
     except Exception as e:
         print(f"  contents-API {path} fehlgeschlagen: {e}")
 
-    for branch in ("main", "master"):
+    for branch in ((ref,) if ref else ("main", "master")):
         try:
             r = requests.get(
                 f"https://raw.githubusercontent.com/{repo}/{branch}/{path}",
@@ -1179,7 +1181,41 @@ def run_fix_ph_order(repo, token, hist_p, dry):
         sys.exit("Korrektur nicht geschrieben.")
 
 
-def fill_gaps(repo, token, league, kb_email, kb_password, dry):
+# Stand von history_players.csv vor dem versehentlichen BACKFILL_ALL-Lauf
+# vom 13.10. (Commit "Reparatur Archiv Spieltag 4/5 (12.10.)" im Daten-Repo).
+RESTORE_1310_REF = "d0c5bb9bf0c322a39d4b2ca68a72fe4f838dfc91"
+RESTORE_1310_FIELDS = ("market_value", "prob", "status", "owner", "final")
+
+
+def restore_1310(repo, token):
+    """Macht den versehentlichen BACKFILL_ALL-Lauf vom 13.10. rueckgaengig,
+    soweit er Schaden angerichtet hat: er hat 199 Zeilen (Spieltag 3 und 5)
+    komplett neu geschrieben und dabei Marktwert, Status, prob, owner und
+    final mit dem Stand von HEUTE ueberschrieben. Diese fuenf Spalten kommen
+    aus der Version davor zurueck. Die dabei nachgetragenen Punkte bleiben,
+    die stimmen. Gibt (Zeilen, Anzahl zurueckgesetzter Zellen) zurueck."""
+    current = parse_csv(gh_read(repo, token, "data/history_players.csv"), PLAYER_FIELDS)
+    before = parse_csv(gh_read(repo, token, "data/history_players.csv",
+                               ref=RESTORE_1310_REF), PLAYER_FIELDS)
+    if not current or not before:
+        sys.exit("Archiv oder Vorversion nicht lesbar, Reparatur abgebrochen.")
+    by_key = {(r.get("nr"), r.get("player_id")): r for r in before}
+    restored = 0
+    for r in current:
+        old = by_key.get((r.get("nr"), r.get("player_id")))
+        if not old:
+            continue
+        for f in RESTORE_1310_FIELDS:
+            if (old.get(f) or "") != "" and r.get(f) != old.get(f):
+                r[f] = old[f]
+                restored += 1
+    print(f"REPAIR_1310: {restored} Zellen (Marktwert, Status, prob, owner, final) "
+          "auf den Stand vor dem Fehllauf zurueckgesetzt.")
+    return current, restored
+
+
+def fill_gaps(repo, token, league, kb_email, kb_password, dry,
+              hist_p=None, pending_changes=0):
     """FILL_GAPS: fuellt im ganzen Archiv rueckwirkend, ohne Vorhandenes
     zu zerstoeren:
       - matchday_minutes fuer jede Zeile aus dem performance-Endpunkt
@@ -1190,8 +1226,13 @@ def fill_gaps(repo, token, league, kb_email, kb_password, dry):
         (betrifft v.a. 113 Zeilen von Spieltag 3 aus der Zeit vor dem
         15.09.-Fix). Anders als REBUILD_POINTS bleiben die Sekundenspalten
         dabei unangetastet.
-    Idempotent, ein zweiter Lauf aendert nichts mehr."""
-    hist_p = parse_csv(gh_read(repo, token, "data/history_players.csv"), PLAYER_FIELDS)
+    Idempotent, ein zweiter Lauf aendert nichts mehr.
+
+    hist_p und pending_changes kommen von restore_1310(): dann werden die
+    schon reparierten Zeilen weiterverarbeitet und alles in einem Commit
+    geschrieben."""
+    if hist_p is None:
+        hist_p = parse_csv(gh_read(repo, token, "data/history_players.csv"), PLAYER_FIELDS)
     if not hist_p:
         sys.exit("history_players.csv nicht lesbar, Abbruch.")
     lid = str((league.get("league") or {}).get("i") or "")
@@ -1247,7 +1288,7 @@ def fill_gaps(repo, token, league, kb_email, kb_password, dry):
         if r.get("lineup_status"):
             counts[r["lineup_status"]] = counts.get(r["lineup_status"], 0) + 1
     print(f"  Verteilung lineup_status: {counts}")
-    if not (filled_min or filled_pts or filled_lineup):
+    if not (filled_min or filled_pts or filled_lineup or pending_changes):
         print("Nichts zu tun.")
         return
     if dry:
@@ -1290,6 +1331,9 @@ def main():
     provisional = os.environ.get("PROVISIONAL") == "1"
     repair_1210 = os.environ.get("REPAIR_1210") == "1"
     fill_gaps_mode = os.environ.get("FILL_GAPS") == "1"
+    repair_1310 = os.environ.get("REPAIR_1310") == "1"
+    if repair_1310:
+        fill_gaps_mode = True   # Reparatur laeuft immer zusammen mit dem Nachtrag
     if not (repo and token):
         sys.exit("DATA_REPO und DATA_TOKEN muessen gesetzt sein.")
 
@@ -1396,7 +1440,9 @@ def main():
              f"Spieltag {provisional_pending[0]['nr']}" if provisional_pending else ""))
 
     if fill_gaps_mode:
-        fill_gaps(repo, token, league, kb_email, kb_password, dry)
+        rows, restored = restore_1310(repo, token) if repair_1310 else (None, 0)
+        fill_gaps(repo, token, league, kb_email, kb_password, dry,
+                  hist_p=rows, pending_changes=restored)
         return
 
     if backfill_all:

@@ -44,42 +44,15 @@ on:
     - cron: "0 21 * * 1"    # Mo 22:00 MEZ
   workflow_dispatch:
     inputs:
-      force:
-        description: "Zeitfenster ignorieren (fuer manuelle Laeufe)"
-        type: boolean
-        default: true
-      provisional:
-        description: "Vorlaeufiger Lauf (final=\"vorlaeufig\") statt des endgueltigen Montagslaufs, zum manuellen Testen"
-        type: boolean
-        default: false
-      dry_run:
-        description: "Nur anzeigen, nichts schreiben"
-        type: boolean
-        default: false
-      test_pool_fetch:
-        description: "Testlauf: Login+Pool-Abfrage wirklich ausfuehren, auch ohne neuen Spieltag (nur zusammen mit dry_run wirksam)"
-        type: boolean
-        default: false
-      backfill_all:
-        description: "Einmalnachtrag: alle bisherigen Spieltage mit exakten Punkten fuer den kompletten Pool ergaenzen"
-        type: boolean
-        default: false
-      fix_ph_order:
-        description: "Einmalkorrektur: vertauschte Spieltag-1/2-Werte aus dem ph-Nachtrag reparieren"
-        type: boolean
-        default: false
-      rebuild_points:
-        description: "Reparatur: diese Spieltage neu aus ph rechnen, z.B. 4,5 (leert deren Einsatzzeiten). Leer lassen = aus"
-        type: string
-        default: ""
-      fill_gaps:
-        description: "Nachtrag: Einsatzminuten, Startelf/Einwechslung je Spieltag (alle Spieltage) und fehlende Spieltagspunkte ins Archiv fuellen"
-        type: boolean
-        default: false
-      repair_1210:
-        description: "Einmalreparatur: Archivschaeden vom 12.10. (Managerzeilen Spieltag 4/5, owner Spieltag 4, final-Markierung) beheben"
-        type: boolean
-        default: false
+      aktion:
+        description: "Was soll passieren?"
+        type: choice
+        default: "Reparatur 13.10. + Luecken fuellen"
+        options:
+          - "Reparatur 13.10. + Luecken fuellen"
+          - "Luecken fuellen (Minuten, Startelf, Punkte)"
+          - "Vorschau Luecken fuellen (schreibt nichts)"
+          - "Normaler Archivlauf"
 
 # Eigene Gruppe: das Archiv soll weder den Dump blockieren noch von ihm
 # blockiert werden.
@@ -108,13 +81,11 @@ jobs:
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
           KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
           KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
-          ARCHIVE_FORCE: ${{ inputs.force && '1' || '' }}
-          PROVISIONAL: ${{ (inputs.provisional && '1') || (github.event_name == 'schedule' && !contains(fromJSON('["15 21 * * 1","15 22 * * 1","15 4 * * 2","15 10 * * 2"]'), github.event.schedule) && '1') || '' }}
-          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
-          TEST_SKIP_CHANGE_CHECK: ${{ inputs.test_pool_fetch && '1' || '' }}
-          BACKFILL_ALL: ${{ inputs.backfill_all && '1' || '' }}
-          FIX_PH_ORDER: ${{ inputs.fix_ph_order && '1' || '' }}
-          REBUILD_POINTS: ${{ inputs.rebuild_points }}
-          REPAIR_1210: ${{ inputs.repair_1210 && '1' || '' }}
-          FILL_GAPS: ${{ inputs.fill_gaps && '1' || '' }}
+          # Manuell gestartet heisst immer: Zeitfenster ignorieren.
+          ARCHIVE_FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}
+          PROVISIONAL: ${{ (github.event_name == 'schedule' && !contains(fromJSON('["15 21 * * 1","15 22 * * 1","15 4 * * 2","15 10 * * 2"]'), github.event.schedule) && '1') || '' }}
+          REPAIR_1310: ${{ startsWith(inputs.aktion, 'Reparatur') && '1' || '' }}
+          FILL_GAPS: ${{ contains(inputs.aktion, 'Luecken') && '1' || '' }}
+          DRY_RUN: ${{ startsWith(inputs.aktion, 'Vorschau') && '1' || '' }}
+          TEST_SKIP_CHANGE_CHECK: ${{ startsWith(inputs.aktion, 'Vorschau') && '1' || '' }}
         run: python kickbase_history.py
