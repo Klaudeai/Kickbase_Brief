@@ -126,3 +126,35 @@ jobs:
           DATA_REPO: ${{ secrets.DATA_REPO }}
           DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
         run: python kickbase_dump.py
+
+  # Nachholer fuer den endgueltigen Spieltagsarchiv-Lauf. Die eigenen
+  # Montags-Termine in kickbase-archiv.yml verschluckt GitHub immer wieder,
+  # genau daraus ist der Spieltag-4/5-Schaden entstanden. Deshalb prueft
+  # jeder Volllauf danach, ob ein endgueltiger Lauf faellig ist. Ausserhalb
+  # von Mo 23 Uhr bis Di 18 Uhr beendet sich das Skript sofort, und wenn der
+  # Spieltag schon endgueltig archiviert ist, findet es nichts Neues.
+  archiv-nachholen:
+    needs: full
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # Dieselbe Gruppe wie kickbase-archiv.yml, damit nie zwei Archivlaeufe
+    # gleichzeitig dieselben CSV-Dateien schreiben.
+    concurrency:
+      group: kickbase-archiv
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Endgueltiges Archiv nachholen, falls faellig
+        env:
+          DATA_REPO: ${{ secrets.DATA_REPO }}
+          DATA_TOKEN: ${{ secrets.DATA_TOKEN }}
+          KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
+          KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
+        run: python kickbase_history.py

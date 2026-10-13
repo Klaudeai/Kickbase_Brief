@@ -1119,17 +1119,21 @@ def main():
                       f"Spieltag-Fensters (Fr 18 Uhr bis Di 4 Uhr). Nichts zu tun.")
                 return
         else:
-            # Fenster Montag 23 Uhr bis Dienstag 12 Uhr statt nur Montag
-            # 23 Uhr: GitHub startet geplante Laeufe oft Stunden zu spaet
-            # (der Mo-22:00-Lauf am 12.10. kam erst Di 03:41). Mit dem
-            # starren Fenster wurde seit Spieltag 3 kein Spieltag mehr
-            # endgueltig. Die zweite Zeitzonen-Variante, die jetzt ebenfalls
-            # ins Fenster faellt, findet ueber die Aenderungspruefung unten
-            # nichts Neues mehr und tut dann nichts.
+            # Fenster Montag 23 Uhr bis Dienstag 18 Uhr statt nur Montag
+            # 23 Uhr: GitHub startet geplante Laeufe oft Stunden zu spaet oder
+            # gar nicht (der Mo-22:00-Lauf am 12.10. kam erst Di 03:41). Mit
+            # dem starren Fenster wurde seit Spieltag 3 kein Spieltag mehr
+            # endgueltig, das war die Ursache des Spieltag-4/5-Schadens.
+            # Zusaetzlich startet jeder Volllauf diesen Lauf als Nachholer
+            # (Job "archiv-nachholen" in kickbase-full.yml), es reicht also,
+            # wenn IRGENDEIN Lauf ins Fenster faellt. Ende 18 Uhr, weil
+            # Dienstagsspiele einer englischen Woche fruehestens 18:30
+            # anstossen. Mehrfache Laeufe im Fenster sind harmlos: nach dem
+            # ersten findet die Aenderungspruefung unten nichts Neues mehr.
             wd, h = now_local.weekday(), now_local.hour
-            if not ((wd == 0 and h >= 23) or (wd == 1 and h < 12)):
+            if not ((wd == 0 and h >= 23) or (wd == 1 and h < 18)):
                 print(f"Ortszeit {now_local:%A %H:%M}, ausserhalb des Fensters "
-                      f"(Montag 23 Uhr bis Dienstag 12 Uhr). Nichts zu tun.")
+                      f"(Montag 23 Uhr bis Dienstag 18 Uhr). Nichts zu tun.")
                 return
     print(f"Ortszeit {now_local:%A, %d.%m.%Y %H:%M}"
           + (" (PROVISIONAL)" if provisional else ""))
