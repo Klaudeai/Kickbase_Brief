@@ -121,7 +121,8 @@ Optional: ARCHIVE_FORCE=1  (Zeitfenster ignorieren, fuer manuelle Laeufe)
                              Zahlen, kein neuer Kickbase-Aufruf. Idempotent,
                              ein zweiter Lauf erkennt selbst, dass schon
                              korrigiert wurde, und tut nichts.)
-          FILL_GAPS=1       (traegt rueckwirkend matchday_minutes fuer alle
+          FILL_GAPS=1       (traegt rueckwirkend matchday_minutes und
+                             lineup_status fuer alle
                              Spieltage aus dem performance-Endpunkt nach und
                              fuellt leere Spieltagspunkte aus "ph", ohne die
                              Sekundenspalten anzufassen. Siehe fill_gaps().
@@ -177,6 +178,10 @@ PLAYER_FIELDS = [
     # (auf die Minute), auch wo matchday_seconds fehlt oder nur eine
     # 50/50-Naeherung ist. Siehe fill_minutes().
     "matchday_minutes",
+    # Seit 13.10.: Rolle am Spieltag aus "st" im performance-Endpunkt:
+    # startelf, eingewechselt, bank, nicht_im_kader (oder eingesetzt, wenn
+    # Minuten da sind, aber "st" unbekannt). Siehe lineup_status().
+    "lineup_status",
 ]
 LEAGUE_FIELDS = [
     "nr", "archived_at", "rank", "manager", "season_points",
@@ -369,37 +374,67 @@ def current_season_matchdays(payload):
         any(e.get("cur") is True for e in es)))
 
 
+def lineup_status(entry, minutes):
+    """Rolle am Spieltag aus "st" im performance-Endpunkt. Am 13.10. an
+    echten Daten abgeglichen: st=3 immer mit wenigen Minuten und Ereignis
+    k=[8] (eingewechselt), st=4 immer mit 0' (Bank), st=5 mit den hohen
+    Punktzahlen (Startelf, Schnitt rund 100 Punkte). st=0/1 ohne Minuten
+    ist nicht sauber unterscheidbar (nicht im Kader, verletzt, gesperrt)
+    und wird deshalb gemeinsam als nicht_im_kader gefuehrt."""
+    st = entry.get("st")
+    if st == 5:
+        return "startelf"
+    if st == 3:
+        return "eingewechselt"
+    if st == 4:
+        return "bank"
+    if minutes:
+        return "eingesetzt"
+    if entry.get("mdst") == 2:
+        return "nicht_im_kader"
+    return None
+
+
 def kb_fetch_minutes(session, lid, pid, debug=False):
-    """Einsatzminuten je Spieltag {day: minuten} aus dem performance-
-    Endpunkt, oder {} wenn nicht abrufbar. Nur abgeschlossene Spieltage
-    (mdst == 2): ohne "mp" heisst dort nicht eingesetzt, also 0."""
+    """Einsatzminuten {day: minuten} und Rolle {day: lineup_status} je
+    Spieltag aus dem performance-Endpunkt, oder ({}, {}) wenn nicht
+    abrufbar. Nur abgeschlossene Spieltage (mdst == 2): ohne "mp" heisst
+    dort nicht eingesetzt, also 0."""
     try:
         r = session.get(f"{KB_BASE}/leagues/{lid}/players/{pid}/performance",
                         timeout=KB_TIMEOUT)
     except Exception:
-        return {}
+        return {}, {}
     if debug:
         print(f"DEBUG performance erster Spieler (id={pid}) status={r.status_code}")
-        print(f"DEBUG performance raw: {r.text[:4000]}")
     if r.status_code != 200:
-        return {}
+        return {}, {}
     try:
         payload = r.json()
     except Exception:
-        return {}
-    out = {}
-    for e in current_season_matchdays(payload):
+        return {}, {}
+    minutes_by_day, lineup_by_day = {}, {}
+    season = current_season_matchdays(payload)
+    if debug:
+        # Nur die laufende Saison, die ist kurz genug fuer das Log.
+        print("DEBUG performance laufende Saison: "
+              + json.dumps(season, ensure_ascii=False)[:6000])
+    for e in season:
         day = e.get("day")
         if not isinstance(day, int):
             continue
         minutes = parse_minutes(e.get("mp"))
+        if minutes is None and e.get("mdst") == 2:
+            minutes = 0
         if minutes is not None:
-            out[day] = minutes
-        elif e.get("mdst") == 2:
-            out[day] = 0
+            minutes_by_day[day] = minutes
+        status = lineup_status(e, minutes)
+        if status:
+            lineup_by_day[day] = status
     if debug:
-        print(f"DEBUG performance Minuten je Spieltag: {out}")
-    return out
+        print(f"DEBUG Minuten je Spieltag: {minutes_by_day}")
+        print(f"DEBUG Rolle je Spieltag: {lineup_by_day}")
+    return minutes_by_day, lineup_by_day
 
 
 def kb_fetch_pool_points(session, lid, player_ids):
@@ -434,10 +469,10 @@ def kb_fetch_pool_points(session, lid, player_ids):
                 season = d.get("tp")
                 if season is None:
                     season = d.get("p")
+                minutes, lineup = kb_fetch_minutes(session, lid, pid,
+                                                   debug=(idx == 1 and debug_first))
                 points[pid] = {"p": season, "ap": d.get("ap"), "ph": d.get("ph") or [],
-                               "sec": d.get("sec"),
-                               "minutes": kb_fetch_minutes(session, lid, pid,
-                                                           debug=(idx == 1 and debug_first))}
+                               "sec": d.get("sec"), "minutes": minutes, "lineup": lineup}
             else:
                 failed.append(pid)
         except Exception:
@@ -1171,7 +1206,7 @@ def fill_gaps(repo, token, league, kb_email, kb_password, dry):
     if failed:
         print(f"  {len(failed)} Spieler ohne Antwort, deren Zeilen bleiben unveraendert.")
 
-    filled_min = filled_pts = 0
+    filled_min = filled_pts = filled_lineup = 0
     no_minutes = set()
     for r in hist_p:
         info = detail.get(r.get("player_id"))
@@ -1184,6 +1219,10 @@ def fill_gaps(repo, token, league, kb_email, kb_password, dry):
         if nr_r in minutes and str(r.get("matchday_minutes", "")) != str(minutes[nr_r]):
             r["matchday_minutes"] = minutes[nr_r]
             filled_min += 1
+        lineup = (info.get("lineup") or {})
+        if nr_r in lineup and r.get("lineup_status", "") != lineup[nr_r]:
+            r["lineup_status"] = lineup[nr_r]
+            filled_lineup += 1
         ph = list(reversed(info.get("ph") or []))
         if r.get("matchday_points", "") == "" and 0 < nr_r <= len(ph):
             entry = ph[nr_r - 1]
@@ -1200,9 +1239,15 @@ def fill_gaps(repo, token, league, kb_email, kb_password, dry):
             filled_pts += 1
 
     print(f"FILL_GAPS: {filled_min} Zeilen mit Einsatzminuten gefuellt/korrigiert, "
+          f"{filled_lineup} Zeilen mit Startelf/Einwechslung gefuellt, "
           f"{filled_pts} Zeilen mit fehlenden Spieltagspunkten gefuellt, "
           f"{len(no_minutes)} Spieler ohne Minutendaten aus 'performance'.")
-    if not (filled_min or filled_pts):
+    counts = {}
+    for r in hist_p:
+        if r.get("lineup_status"):
+            counts[r["lineup_status"]] = counts.get(r["lineup_status"], 0) + 1
+    print(f"  Verteilung lineup_status: {counts}")
+    if not (filled_min or filled_pts or filled_lineup):
         print("Nichts zu tun.")
         return
     if dry:
@@ -1590,6 +1635,7 @@ def main():
             "owner": my_manager_name if is_squad else (base.get("owner_name") or ""),
             "final": PROVISIONAL_MARK if provisional else FINAL_MARK,
             "matchday_minutes": ((live or {}).get("minutes") or {}).get(nr, ""),
+            "lineup_status": ((live or {}).get("lineup") or {}).get(nr, ""),
         }
 
     new_p = []
