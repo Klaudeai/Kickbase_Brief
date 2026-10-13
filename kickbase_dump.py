@@ -45,6 +45,7 @@ import statistics
 import sys
 import time
 from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import requests
 from requests.adapters import HTTPAdapter
@@ -570,6 +571,15 @@ def carry_over(prev_players, rec):
     return rec
 
 
+def _has_details(prev_players, pid):
+    """Hat der letzte Stand fuer diesen Spieler schon die teuren Felder?
+    Nicht nur "war schon da": ein Spieler, der zwischen zwei Volllaeufen
+    gekauft oder gelistet wurde, steht auch im naechsten Schnelllauf-Stand
+    noch ohne Details drin und muss trotzdem nachgeladen werden."""
+    old = prev_players.get(str(pid))
+    return bool(old and old.get("mv_history"))
+
+
 def index_by_id(payload):
     return {
         str(p.get("i")): p
@@ -591,6 +601,117 @@ def _match_own_ranking_row(ranking_rows, my_uid, my_place):
     row = next((r for r in ranking_rows if r.get("spl") == my_place), None)
     return row, ("spl == league.pl (user_id noch nicht bekannt oder "
                 "ranking-Zeile nicht gefunden)")
+
+
+WEEKDAYS_DE = ("Mo", "Di", "Mi", "Do", "Fr", "Sa", "So")
+BERLIN = ZoneInfo("Europe/Berlin")
+
+
+def _local_label(iso):
+    """'2026-10-16T18:30:00Z' -> 'Fr 16.10. 20:30' (Ortszeit Berlin)."""
+    try:
+        dt = datetime.fromisoformat(str(iso).replace("Z", "+00:00")).astimezone(BERLIN)
+    except Exception:
+        return None
+    return f"{WEEKDAYS_DE[dt.weekday()]} {dt:%d.%m. %H:%M}"
+
+
+def build_schedule(lid, probes, team_names, now):
+    """Spielplan aus dem Detail-Endpunkt je eines Spielers pro Verein.
+
+    /leagues/{lid}/players/{pid} liefert in "mdsum" fuer den Verein des
+    Spielers den aktuellen Spieltag ("cur": true) und die zwei folgenden,
+    je mit Gegner (t1 = Heim, t2 = Gast), Anstoss ("md", UTC) und Status
+    ("mdst": 0 = nicht begonnen, 2 = abgepfiffen, dazwischen laeuft). Am
+    13.10. in einer echten Antwort gesehen. Ein Spieler je Verein reicht
+    also fuer den kompletten Spielplan rund um jetzt: hoechstens 18
+    Abfragen.
+
+    Gibt (schedule fuer league.json, {tid: naechste Spiele}, genutzte
+    Probe-IDs) zurueck, oder (None, {}, {}) wenn nichts abrufbar war."""
+    matches, used = {}, {}
+    for tid, pid in sorted(probes.items()):
+        if team_names and tid not in team_names:
+            continue
+        d = try_get(f"/leagues/{lid}/players/{pid}", "schedule probe")
+        entries = (d or {}).get("mdsum") or []
+        if not entries:
+            continue
+        used[tid] = pid
+        for e in entries:
+            day, t1, t2 = e.get("day"), str(e.get("t1") or ""), str(e.get("t2") or "")
+            if not isinstance(day, int) or not t1 or not t2:
+                continue
+            matches[(day, t1, t2)] = {
+                "day": day, "home_tid": t1, "away_tid": t2,
+                "home": team_names.get(t1, t1), "away": team_names.get(t2, t2),
+                "kickoff": e.get("md"), "kickoff_local": _local_label(e.get("md")),
+                "status": e.get("mdst"), "cur": e.get("cur") is True,
+                "score": (f"{e.get('t1g')}:{e.get('t2g')}"
+                          if e.get("mdst") in (1, 2) else None),
+            }
+    if not matches:
+        return None, {}, {}
+
+    by_day = {}
+    for m in matches.values():
+        by_day.setdefault(m["day"], []).append(m)
+
+    def summary(day):
+        ms = sorted(by_day.get(day) or [], key=lambda m: str(m["kickoff"]))
+        if not ms:
+            return None
+        kicks = [str(m["kickoff"]) for m in ms if m["kickoff"]]
+        return {
+            "day": day,
+            "matches_known": len(ms),
+            "first_kickoff": kicks[0] if kicks else None,
+            "first_kickoff_local": _local_label(kicks[0]) if kicks else None,
+            "last_kickoff": kicks[-1] if kicks else None,
+            "last_kickoff_local": _local_label(kicks[-1]) if kicks else None,
+            "started": any(m["status"] not in (0, None) for m in ms),
+            "all_finished": len(ms) >= 9 and all(m["status"] == 2 for m in ms),
+            "matches": [{k: m[k] for k in ("home", "away", "kickoff_local",
+                                           "status", "score")} for m in ms],
+        }
+
+    cur_days = [m["day"] for m in matches.values() if m["cur"]]
+    current = max(cur_days) if cur_days else min(by_day)
+    upcoming = sorted(d for d, ms in by_day.items()
+                      if all(m["status"] == 0 for m in ms)
+                      and all(str(m["kickoff"] or "9") > now.isoformat()[:19]
+                              for m in ms))
+    nxt = upcoming[0] if upcoming else None
+    schedule = {
+        "fetched_at": now.isoformat(),
+        "teams_covered": len(used),
+        "current_matchday": summary(current),
+        "next_matchday": summary(nxt) if nxt is not None else None,
+        "zero_point_deadline": summary(nxt)["first_kickoff"] if nxt is not None else None,
+        "zero_point_deadline_local": (summary(nxt)["first_kickoff_local"]
+                                      if nxt is not None else None),
+        "note": (
+            "Aus dem Detail-Endpunkt je eines Spielers pro Verein (mdsum). "
+            "current_matchday = laufender bzw. zuletzt gespielter Spieltag, "
+            "all_finished = alle 9 Spiele abgepfiffen (status 2). "
+            "next_matchday = naechster noch nicht begonnener Spieltag. "
+            "zero_point_deadline = dessen erster Anstoss: bis dahin muss das "
+            "Budget im Plus sein (0-Punkte-Regel). status: 0 nicht begonnen, "
+            "2 abgepfiffen, sonst laufend. Zeiten *_local in Ortszeit Berlin."
+        ),
+    }
+
+    team_next = {}
+    for m in sorted(matches.values(), key=lambda m: (m["day"], str(m["kickoff"]))):
+        if m["status"] == 2:
+            continue
+        for tid, opp, home in ((m["home_tid"], m["away"], True),
+                               (m["away_tid"], m["home"], False)):
+            team_next.setdefault(tid, []).append({
+                "day": m["day"], "opponent": opp, "home": home,
+                "kickoff_local": m["kickoff_local"],
+            })
+    return schedule, team_next, used
 
 
 def collect(league_entry, me_user, state=None, mode="full", prev=None,
@@ -860,11 +981,10 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
         lu_players = find_longest_list(lineup) or []
         league["lineup_players"] = [scalars(p) for p in lu_players[:20]]
 
-    fixtures = try_get(f"/competitions/{cpi}/matchdays", "fixtures")
-    if fixtures:
-        days = find_longest_list(fixtures) or []
-        # Only the matchdays around now matter for a daily briefing.
-        league["matchdays"] = [scalars(d) for d in days[:3]]
+    # Frueher stand hier /competitions/{cpi}/matchdays -> league["matchdays"].
+    # Das lieferte nach scalars() nur {"day": 1..3, "mdln": ...}, ohne
+    # Spiele und immer die ersten drei Spieltage der Saison - wertlos. Der
+    # Spielplan kommt jetzt aus build_schedule() am Ende von collect().
 
     # Top scorers of the competition - shape is {"it":[{pi,n,tid,p,pos,...}]}.
     pool = try_get(f"/competitions/{cpi}/players", "top players")
@@ -889,13 +1009,27 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
     # ---- market (with per-player enrichment) ----
     market_raw = try_get(f"/leagues/{lid}/market", "market") or {}
     market_players = []
+    light_enriched = []
     for p in (market_raw.get("it") or []):
         pid = p.get("i")
         base = player_base(p, include_market_fields=True)
-        if light:
+        if light and _has_details(prev_market, pid):
             rec = derive_metrics(carry_over(prev_market, base))
+        elif light and _has_details(prev_squad, pid):
+            # Eigenes, frisch gelistetes Kaderspieler-Listing: die teuren
+            # Felder liegen schon in squad.json.
+            rec = derive_metrics(carry_over(prev_squad, base))
+        elif pid:
+            # Volllauf, oder im Schnelllauf ein seit dem letzten Volllauf NEU
+            # gelisteter Spieler. Bis 13.10. blieb der im Schnelllauf bis zum
+            # naechsten Volllauf (bis zu 9 Stunden) ohne Marktwertverlauf,
+            # Form und Minuten - am 13.10. 15 von 56 Marktspielern, genau
+            # die frischen Kaufkandidaten. Drei Abfragen je neuem Spieler.
+            rec = enrich_player(lid, pid, base)
+            if light:
+                light_enriched.append(rec.get("name") or str(pid))
         else:
-            rec = enrich_player(lid, pid, base) if pid else base
+            rec = base
         if team_names.get(str(rec.get("tid"))):
             rec["team"] = team_names[str(rec["tid"])]
 
@@ -1069,10 +1203,17 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
     for p in squad_entries:
         pid = p.get("i")
         base = player_base(p)
-        if light:
+        is_new_in_squad = light and not _has_details(prev_squad, pid)
+        if light and not is_new_in_squad:
             rec = derive_metrics(carry_over(prev_squad, base))
+        elif pid:
+            # Wie beim Markt: ein frisch gekaufter Spieler bekommt im
+            # Schnelllauf sofort Details statt erst beim naechsten Volllauf.
+            rec = enrich_player(lid, pid, base)
+            if light:
+                light_enriched.append(rec.get("name") or str(pid))
         else:
-            rec = enrich_player(lid, pid, base) if pid else base
+            rec = base
         if team_names.get(str(rec.get("tid"))):
             rec["team"] = team_names[str(rec["tid"])]
         rec["listed_by_me"] = str(pid) in my_listings
@@ -1090,7 +1231,7 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
 
         # The transfer history is authoritative: it names every owner and the
         # price paid, so "bought" vs "assigned at draft" stops being a guess.
-        hist = None if light else try_get(
+        hist = None if (light and not is_new_in_squad) else try_get(
             f"/leagues/{lid}/players/{pid}/transferhistory", "transfer history"
         )
         entries = (hist or {}).get("it") or []
@@ -1104,10 +1245,10 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
                 rec["profit_vs_purchase_actual"] = mv - last["trp"]
         elif entries:
             rec["acquired"] = "zugelost_oder_uebernommen"
-        elif not light:
+        elif not light or is_new_in_squad:
             rec["acquired"] = "unbekannt"
 
-        if not light:
+        if not light or is_new_in_squad:
             rec["owner_history_count"] = len(entries)
 
         squad_players.append(rec)
@@ -1231,9 +1372,27 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
         "Falls die API das Budget der Mitspieler liefert, steht es in "
         "rivals[].dashboard bzw. rivals[].ranking."
     )
+    # ---- Spielplan: aktueller und naechster Spieltag, je Verein ----
+    probes = dict((state or {}).get("team_probe_ids") or {})
+    for p in pool + squad_players + market_players:
+        tid_, pid_ = str(p.get("tid") or ""), str(p.get("i") or "")
+        if tid_ and pid_ and tid_ not in probes:
+            probes[tid_] = pid_
+    schedule, team_next, used_probes = build_schedule(lid, probes, team_names, now)
+    if schedule:
+        league["schedule"] = schedule
+        for p in market_players + squad_players + pool:
+            nxt = team_next.get(str(p.get("tid") or ""))
+            if nxt:
+                p["next_matches"] = nxt[:2]
+    if light_enriched:
+        print(f"  Schnelllauf: {len(light_enriched)} neue Spieler nachgeladen "
+              f"({', '.join(light_enriched[:8])}{' ...' if len(light_enriched) > 8 else ''})")
+
     new_state = {
         "listings": new_listing_state,
         "identity": {"manager_name": my_name, "user_id": my_uid},
+        "team_probe_ids": used_probes or probes,
         "updated_at": stamp,
     }
     players_file = {"fetched_at": stamp, "players": pool,
