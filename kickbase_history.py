@@ -148,7 +148,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import requests
@@ -1214,6 +1214,43 @@ def restore_1310(repo, token):
     return current, restored
 
 
+FINAL_DELAY_HOURS = 26   # Anstoss letztes Spiel + 2h Spiel + 24h fuer Kickbase-Korrekturen
+
+
+def final_gate(league, now_utc, window_ok):
+    """Darf der endgueltige Lauf jetzt schreiben? -> (ok, Begruendung, Spieltag).
+
+    Grundlage ist league["schedule"]["current_matchday"] aus kickbase_dump.py
+    (echte Anstosszeiten und Spielstatus aller 9 Spiele). Endgueltig wird ein
+    Spieltag, sobald alle 9 Spiele abgepfiffen sind UND seit dem letzten
+    Anstoss FINAL_DELAY_HOURS vergangen sind. Die Wartezeit ist Absicht:
+    Kickbase korrigiert Punkte noch Tage spaeter (am 13.10. gesehen: 15, -30,
+    -77 Punkte zwei Tage nach dem Spieltag). Damit ist es egal, ob ein
+    Spieltag Fr-So, mit Montagsspiel oder als englische Woche laeuft, und
+    egal, wann GitHub den Lauf startet - der Nachholer nach jedem Volllauf
+    trifft das Fenster bis zum naechsten Spieltag sicher.
+
+    Fehlt der Spielplan (aeltere league.json, oder weniger als 9 Spiele
+    bekannt), gilt wie bisher das feste Fenster Mo 23 Uhr bis Di 18 Uhr."""
+    cur = ((league.get("schedule") or {}).get("current_matchday")) or {}
+    if (cur.get("matches_known") or 0) < 9 or not cur.get("last_kickoff"):
+        return (window_ok,
+                "kein vollstaendiger Spielplan in league.json, festes Fenster "
+                f"Mo 23 bis Di 18 Uhr: {'offen' if window_ok else 'zu'}", None)
+    day = cur.get("day")
+    if not cur.get("all_finished"):
+        return False, f"Spieltag {day} ist noch nicht komplett abgepfiffen", day
+    try:
+        last = datetime.fromisoformat(str(cur["last_kickoff"]).replace("Z", "+00:00"))
+    except Exception:
+        return window_ok, "Anstosszeit nicht lesbar, festes Fenster", None
+    ready = last + timedelta(hours=FINAL_DELAY_HOURS)
+    if now_utc < ready:
+        return (False, f"Spieltag {day} abgepfiffen, endgueltig erst ab "
+                f"{ready.astimezone(TZ):%d.%m. %H:%M} Uhr (Korrekturen abwarten)", day)
+    return True, f"Spieltag {day} komplett abgepfiffen, wird endgueltig", day
+
+
 def fill_gaps(repo, token, league, kb_email, kb_password, dry,
               hist_p=None, pending_changes=0):
     """FILL_GAPS: fuellt im ganzen Archiv rueckwirkend, ohne Vorhandenes
@@ -1349,6 +1386,7 @@ def main():
         return
 
     now_local = datetime.now(TZ)
+    check_final_gate, window_ok = False, False
     if not force and not backfill_all and not rebuild_points and not fill_gaps_mode:
         if provisional:
             # Deckt das ganze moegliche Spieltag-Fenster ab (Fr 18 Uhr bis
@@ -1379,11 +1417,13 @@ def main():
             # Dienstagsspiele einer englischen Woche fruehestens 18:30
             # anstossen. Mehrfache Laeufe im Fenster sind harmlos: nach dem
             # ersten findet die Aenderungspruefung unten nichts Neues mehr.
+            #
+            # Seit 13.10. ist dieses Fenster nur noch der Rueckfall: liegt
+            # in league.json ein Spielplan (schedule, aus kickbase_dump.py),
+            # entscheidet final_gate() anhand der echten Abpfiffe, siehe dort.
             wd, h = now_local.weekday(), now_local.hour
-            if not ((wd == 0 and h >= 23) or (wd == 1 and h < 18)):
-                print(f"Ortszeit {now_local:%A %H:%M}, ausserhalb des Fensters "
-                      f"(Montag 23 Uhr bis Dienstag 18 Uhr). Nichts zu tun.")
-                return
+            window_ok = (wd == 0 and h >= 23) or (wd == 1 and h < 18)
+            check_final_gate = True
     print(f"Ortszeit {now_local:%A, %d.%m.%Y %H:%M}"
           + (" (PROVISIONAL)" if provisional else ""))
 
@@ -1393,6 +1433,14 @@ def main():
         sys.exit("league.json oder squad.json nicht lesbar.")
     league = json.loads(league)
     squad = json.loads(squad)
+
+    expected_day = None
+    if check_final_gate:
+        ok, reason, expected_day = final_gate(league, datetime.now(timezone.utc), window_ok)
+        print(f"Endgueltiger Lauf: {reason}")
+        if not ok:
+            print("Nichts zu tun.")
+            return
 
     fetched = league.get("fetched_at")
     age_h = None
@@ -1576,6 +1624,10 @@ def main():
             "'ph' ohnehin rueckwirkend exakt.")
     print(f"Spieltag laut Kickbase-Punktehistorie: {nr} "
           f"({agree} von {seen} abgefragten Spielern mit dieser Laenge)")
+    if expected_day is not None and nr != expected_day:
+        sys.exit(f"Punktehistorie sagt Spieltag {nr}, der Spielplan sagt "
+                 f"{expected_day}. Bei so einem Widerspruch wird nichts "
+                 "endgueltig geschrieben, der naechste Lauf versucht es erneut.")
 
     if last_archived_nr and nr > last_archived_nr + 1:
         fehlend = ",".join(str(x) for x in range(last_archived_nr + 1, nr))

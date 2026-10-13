@@ -130,9 +130,11 @@ jobs:
   # Nachholer fuer den endgueltigen Spieltagsarchiv-Lauf. Die eigenen
   # Montags-Termine in kickbase-archiv.yml verschluckt GitHub immer wieder,
   # genau daraus ist der Spieltag-4/5-Schaden entstanden. Deshalb prueft
-  # jeder Volllauf danach, ob ein endgueltiger Lauf faellig ist. Ausserhalb
-  # von Mo 23 Uhr bis Di 18 Uhr beendet sich das Skript sofort, und wenn der
-  # Spieltag schon endgueltig archiviert ist, findet es nichts Neues.
+  # jeder Volllauf danach, ob ein endgueltiger Lauf faellig ist: laut
+  # Spielplan in league.json alle 9 Spiele abgepfiffen und 26 Stunden seit
+  # dem letzten Anstoss (final_gate() in kickbase_history.py). Sonst beendet
+  # sich das Skript sofort, und wenn der Spieltag schon endgueltig
+  # archiviert ist, findet es nichts Neues.
   archiv-nachholen:
     needs: full
     if: github.event_name == 'schedule'
