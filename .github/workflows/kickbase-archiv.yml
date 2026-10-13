@@ -47,9 +47,9 @@ on:
       aktion:
         description: "Was soll passieren?"
         type: choice
-        default: "Reparatur 13.10. + Luecken fuellen"
+        default: "Liga-Historie nachtragen (Spieltag 4 aus App)"
         options:
-          - "Reparatur 13.10. + Luecken fuellen"
+          - "Liga-Historie nachtragen (Spieltag 4 aus App)"
           - "Luecken fuellen (Minuten, Startelf, Punkte)"
           - "Vorschau Luecken fuellen (schreibt nichts)"
           - "Normaler Archivlauf"
@@ -86,6 +86,7 @@ jobs:
           PROVISIONAL: ${{ (github.event_name == 'schedule' && !contains(fromJSON('["15 21 * * 1","15 22 * * 1","15 4 * * 2","15 10 * * 2"]'), github.event.schedule) && '1') || '' }}
           REPAIR_1310: ${{ startsWith(inputs.aktion, 'Reparatur') && '1' || '' }}
           FILL_GAPS: ${{ contains(inputs.aktion, 'Luecken') && '1' || '' }}
+          LIGA_NACHTRAG: ${{ startsWith(inputs.aktion, 'Liga-Historie') && '1' || '' }}
           DRY_RUN: ${{ startsWith(inputs.aktion, 'Vorschau') && '1' || '' }}
           TEST_SKIP_CHANGE_CHECK: ${{ startsWith(inputs.aktion, 'Vorschau') && '1' || '' }}
         run: python kickbase_history.py
