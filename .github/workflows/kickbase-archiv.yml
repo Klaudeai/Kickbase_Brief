@@ -72,6 +72,10 @@ on:
         description: "Reparatur: diese Spieltage neu aus ph rechnen, z.B. 4,5 (leert deren Einsatzzeiten). Leer lassen = aus"
         type: string
         default: ""
+      fill_gaps:
+        description: "Nachtrag: Einsatzminuten je Spieltag (alle Spieltage) und fehlende Spieltagspunkte ins Archiv fuellen"
+        type: boolean
+        default: false
       repair_1210:
         description: "Einmalreparatur: Archivschaeden vom 12.10. (Managerzeilen Spieltag 4/5, owner Spieltag 4, final-Markierung) beheben"
         type: boolean
@@ -112,4 +116,5 @@ jobs:
           FIX_PH_ORDER: ${{ inputs.fix_ph_order && '1' || '' }}
           REBUILD_POINTS: ${{ inputs.rebuild_points }}
           REPAIR_1210: ${{ inputs.repair_1210 && '1' || '' }}
+          FILL_GAPS: ${{ inputs.fill_gaps && '1' || '' }}
         run: python kickbase_history.py
