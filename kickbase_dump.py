@@ -40,6 +40,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import statistics
 import sys
 import time
@@ -250,21 +251,75 @@ def compact_mv_history(payload, n):
     return {"from": first_date, "days": len(values), "values": values}
 
 
-def compact_form(payload, n):
-    """Recent matchdays, numeric fields only."""
-    series = tail_series(payload, n)
-    if not series:
+def parse_minutes(v):
+    """Einsatzminuten aus "mp". Kickbase liefert sie im performance-Endpunkt
+    als Text wie "90'" statt als Zahl - genau deshalb fielen sie bis 13.10.
+    beim reinen Zahlenfilter in compact_form() heraus. Nachspielzeit-
+    Schreibweisen wie "45+2'" werden zusammengezaehlt."""
+    if isinstance(v, bool) or v is None:
         return None
+    if isinstance(v, (int, float)):
+        return int(v)
+    digits = re.findall(r"\d+", str(v))
+    return sum(int(d) for d in digits) if digits else None
+
+
+def current_season_matchdays(payload):
+    """Die Spieltagsliste der LAUFENDEN Saison aus einer performance-Antwort.
+
+    Die Antwort enthaelt eine Liste je Saison (und je Liga, bei Zugaengen
+    aus dem Ausland). Bis 13.10. nahm tail_series() einfach die LAENGSTE
+    Liste - das ist zu Saisonbeginn immer die abgeschlossene Vorsaison mit
+    34 Spieltagen, recent_form zeigte deshalb bei jedem Spieler die
+    Spieltage 30-34 der Vorsaison. Jetzt gewinnt die Liste mit dem
+    juengsten Spieldatum ("md"), ersatzweise die mit einem "cur"-Eintrag."""
+    candidates = []
+
+    def walk(obj, depth=0):
+        if depth > 6:
+            return
+        if isinstance(obj, list):
+            entries = [e for e in obj if isinstance(e, dict) and "day" in e]
+            if entries:
+                candidates.append(entries)
+            for item in obj:
+                walk(item, depth + 1)
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                walk(v, depth + 1)
+
+    walk(payload)
+    if not candidates:
+        return []
+
+    def rank(entries):
+        dates = [str(e.get("md")) for e in entries if e.get("md")]
+        has_cur = any(e.get("cur") is True for e in entries)
+        return (max(dates) if dates else "", has_cur)
+
+    return max(candidates, key=rank)
+
+
+def compact_form(payload, n):
+    """Letzte n Spieltage der laufenden Saison, flach. "mp" wird zu
+    ganzen Minuten umgerechnet (siehe parse_minutes)."""
+    series = current_season_matchdays(payload)[-n:]
     out = []
     for entry in series:
-        if not isinstance(entry, dict):
-            continue
-        nums = {
+        rec = {
             k: v for k, v in entry.items()
             if isinstance(v, (int, float)) and not isinstance(v, bool)
         }
-        if nums:
-            out.append(dict(list(nums.items())[:FORM_KEYS_MAX]))
+        rec = dict(list(rec.items())[:FORM_KEYS_MAX])
+        rec["day"] = entry.get("day")
+        if entry.get("p") is not None:
+            rec["p"] = entry.get("p")
+        minutes = parse_minutes(entry.get("mp"))
+        if minutes is not None:
+            rec["mp"] = minutes
+        if entry.get("md"):
+            rec["md"] = entry.get("md")
+        out.append(rec)
     return out or None
 
 
@@ -385,7 +440,12 @@ def derive_metrics(rec):
 
     form = rec.get("recent_form") or []
     if form:
-        mins = [f.get("mp") for f in form if isinstance(f.get("mp"), (int, float))]
+        # Abgeschlossene Spieltage (mdst == 2) ohne "mp" heissen: nicht
+        # eingesetzt, also 0 Minuten. Ohne mdst-Angabe zaehlt nur, was ein
+        # "mp" hat, statt einen noch laufenden Spieltag als 0 zu werten.
+        mins = [f["mp"] if isinstance(f.get("mp"), (int, float)) else 0
+                for f in form
+                if isinstance(f.get("mp"), (int, float)) or f.get("mdst") == 2]
         pts = [f.get("p") for f in form if isinstance(f.get("p"), (int, float))]
         if mins:
             rec["minutes_last_matchdays"] = sum(mins)

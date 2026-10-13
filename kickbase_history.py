@@ -121,6 +121,11 @@ Optional: ARCHIVE_FORCE=1  (Zeitfenster ignorieren, fuer manuelle Laeufe)
                              Zahlen, kein neuer Kickbase-Aufruf. Idempotent,
                              ein zweiter Lauf erkennt selbst, dass schon
                              korrigiert wurde, und tut nichts.)
+          FILL_GAPS=1       (traegt rueckwirkend matchday_minutes fuer alle
+                             Spieltage aus dem performance-Endpunkt nach und
+                             fuellt leere Spieltagspunkte aus "ph", ohne die
+                             Sekundenspalten anzufassen. Siehe fill_gaps().
+                             Mit DRY_RUN=1 nur Vorschau. Idempotent.)
           REPAIR_1210=1     (Einmalreparatur der Archivschaeden vom 12.10.,
                              die REBUILD_POINTS nicht abdeckt: Managerzeilen
                              Spieltag 4, Manager-Spieltagspunkte Spieltag 5,
@@ -139,6 +144,7 @@ import csv
 import io
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime, timezone
@@ -165,6 +171,12 @@ PLAYER_FIELDS = [
     "market_value", "season_points", "matchday_points", "avg_matchday_points",
     "matchday_points_per_mio", "season_seconds", "matchday_seconds",
     "prob", "status", "acquired", "purchase_price", "owner", "final",
+    # Seit 13.10.: Einsatzminuten JE SPIELTAG direkt aus Kickbases
+    # performance-Endpunkt ("mp"), nicht als Differenz zweier Archivstaende
+    # wie matchday_seconds. Damit rueckwirkend fuer jeden Spieltag exakt
+    # (auf die Minute), auch wo matchday_seconds fehlt oder nur eine
+    # 50/50-Naeherung ist. Siehe fill_minutes().
+    "matchday_minutes",
 ]
 LEAGUE_FIELDS = [
     "nr", "archived_at", "rank", "manager", "season_points",
@@ -319,6 +331,77 @@ def kb_login(email, password, attempts=3):
     return None
 
 
+def parse_minutes(v):
+    """Einsatzminuten aus "mp" (im performance-Endpunkt Text wie "90'").
+    Gleiche Logik wie parse_minutes() in kickbase_dump.py."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return int(v)
+    digits = re.findall(r"\d+", str(v))
+    return sum(int(d) for d in digits) if digits else None
+
+
+def current_season_matchdays(payload):
+    """Spieltagsliste der laufenden Saison aus einer performance-Antwort:
+    die Liste mit dem juengsten Spieldatum ("md"), ersatzweise die mit
+    einem "cur"-Eintrag. Gleiche Logik wie in kickbase_dump.py."""
+    candidates = []
+
+    def walk(obj, depth=0):
+        if depth > 6:
+            return
+        if isinstance(obj, list):
+            entries = [e for e in obj if isinstance(e, dict) and "day" in e]
+            if entries:
+                candidates.append(entries)
+            for item in obj:
+                walk(item, depth + 1)
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                walk(v, depth + 1)
+
+    walk(payload)
+    if not candidates:
+        return []
+    return max(candidates, key=lambda es: (
+        max((str(e.get("md")) for e in es if e.get("md")), default=""),
+        any(e.get("cur") is True for e in es)))
+
+
+def kb_fetch_minutes(session, lid, pid, debug=False):
+    """Einsatzminuten je Spieltag {day: minuten} aus dem performance-
+    Endpunkt, oder {} wenn nicht abrufbar. Nur abgeschlossene Spieltage
+    (mdst == 2): ohne "mp" heisst dort nicht eingesetzt, also 0."""
+    try:
+        r = session.get(f"{KB_BASE}/leagues/{lid}/players/{pid}/performance",
+                        timeout=KB_TIMEOUT)
+    except Exception:
+        return {}
+    if debug:
+        print(f"DEBUG performance erster Spieler (id={pid}) status={r.status_code}")
+        print(f"DEBUG performance raw: {r.text[:4000]}")
+    if r.status_code != 200:
+        return {}
+    try:
+        payload = r.json()
+    except Exception:
+        return {}
+    out = {}
+    for e in current_season_matchdays(payload):
+        day = e.get("day")
+        if not isinstance(day, int):
+            continue
+        minutes = parse_minutes(e.get("mp"))
+        if minutes is not None:
+            out[day] = minutes
+        elif e.get("mdst") == 2:
+            out[day] = 0
+    if debug:
+        print(f"DEBUG performance Minuten je Spieltag: {out}")
+    return out
+
+
 def kb_fetch_pool_points(session, lid, player_ids):
     """Saisonpunkte, Punkteschnitt und Spieltag-Punktehistorie je Spieler-ID,
     live geholt.
@@ -352,7 +435,9 @@ def kb_fetch_pool_points(session, lid, player_ids):
                 if season is None:
                     season = d.get("p")
                 points[pid] = {"p": season, "ap": d.get("ap"), "ph": d.get("ph") or [],
-                               "sec": d.get("sec")}
+                               "sec": d.get("sec"),
+                               "minutes": kb_fetch_minutes(session, lid, pid,
+                                                           debug=(idx == 1 and debug_first))}
             else:
                 failed.append(pid)
         except Exception:
@@ -1059,6 +1144,80 @@ def run_fix_ph_order(repo, token, hist_p, dry):
         sys.exit("Korrektur nicht geschrieben.")
 
 
+def fill_gaps(repo, token, league, kb_email, kb_password, dry):
+    """FILL_GAPS: fuellt im ganzen Archiv rueckwirkend, ohne Vorhandenes
+    zu zerstoeren:
+      - matchday_minutes fuer jede Zeile aus dem performance-Endpunkt
+        (exakte Einsatzminuten je Spieltag, auch fuer Spieltag 4, wo die
+        Sekunden verloren sind, und fuer Spieltag 1/2, wo matchday_seconds
+        nur eine 50/50-Naeherung ist)
+      - leere matchday_points/season_points/avg_matchday_points aus "ph"
+        (betrifft v.a. 113 Zeilen von Spieltag 3 aus der Zeit vor dem
+        15.09.-Fix). Anders als REBUILD_POINTS bleiben die Sekundenspalten
+        dabei unangetastet.
+    Idempotent, ein zweiter Lauf aendert nichts mehr."""
+    hist_p = parse_csv(gh_read(repo, token, "data/history_players.csv"), PLAYER_FIELDS)
+    if not hist_p:
+        sys.exit("history_players.csv nicht lesbar, Abbruch.")
+    lid = str((league.get("league") or {}).get("i") or "")
+    if not (lid and kb_email and kb_password):
+        sys.exit("Liga-ID oder Kickbase-Zugangsdaten fehlen, FILL_GAPS nicht moeglich.")
+    ids = sorted({r["player_id"] for r in hist_p if r.get("player_id")})
+    print(f"FILL_GAPS: {len(ids)} Spieler, Login bei Kickbase...")
+    kb_session = kb_login(kb_email, kb_password)
+    if not kb_session:
+        sys.exit("Login fehlgeschlagen, FILL_GAPS abgebrochen.")
+    detail, failed = kb_fetch_pool_points(kb_session, lid, ids)
+    if failed:
+        print(f"  {len(failed)} Spieler ohne Antwort, deren Zeilen bleiben unveraendert.")
+
+    filled_min = filled_pts = 0
+    no_minutes = set()
+    for r in hist_p:
+        info = detail.get(r.get("player_id"))
+        nr_r = _nr_of(r)
+        if not info or not nr_r:
+            continue
+        minutes = (info.get("minutes") or {})
+        if not minutes:
+            no_minutes.add(r["player_id"])
+        if nr_r in minutes and str(r.get("matchday_minutes", "")) != str(minutes[nr_r]):
+            r["matchday_minutes"] = minutes[nr_r]
+            filled_min += 1
+        ph = list(reversed(info.get("ph") or []))
+        if r.get("matchday_points", "") == "" and 0 < nr_r <= len(ph):
+            entry = ph[nr_r - 1]
+            md = entry["p"] if entry.get("hp") and entry.get("p") is not None else 0
+            cum = sum(e["p"] for e in ph[:nr_r] if e.get("hp") and e.get("p") is not None)
+            r["matchday_points"] = int(md)
+            if r.get("season_points", "") == "":
+                r["season_points"] = int(cum)
+            if r.get("avg_matchday_points", "") == "":
+                r["avg_matchday_points"] = round(cum / nr_r, 1)
+            mv = _numf(r.get("market_value"))
+            if mv and r.get("matchday_points_per_mio", "") == "":
+                r["matchday_points_per_mio"] = round(md / (mv / 1_000_000), 1)
+            filled_pts += 1
+
+    print(f"FILL_GAPS: {filled_min} Zeilen mit Einsatzminuten gefuellt/korrigiert, "
+          f"{filled_pts} Zeilen mit fehlenden Spieltagspunkten gefuellt, "
+          f"{len(no_minutes)} Spieler ohne Minutendaten aus 'performance'.")
+    if not (filled_min or filled_pts):
+        print("Nichts zu tun.")
+        return
+    if dry:
+        print("DRY_RUN, nichts geschrieben. Vorschau:")
+        sample = [r for r in hist_p if r.get("matchday_minutes") not in ("", None)][:5]
+        print(render_csv(PLAYER_FIELDS, sample))
+        return
+    good, err = gh_put(repo, token, "data/history_players.csv",
+                       render_csv(PLAYER_FIELDS, hist_p),
+                       "Archiv: Einsatzminuten je Spieltag und fehlende Punkte nachgetragen")
+    print(f"  {'OK  ' if good else 'FAIL'} data/history_players.csv" + (f" - {err}" if err else ""))
+    if not good:
+        sys.exit("FILL_GAPS nicht geschrieben.")
+
+
 # --------------------------------------------------------------------------
 # main
 # --------------------------------------------------------------------------
@@ -1085,6 +1244,7 @@ def main():
     rebuild_points = parse_rebuild_targets(os.environ.get("REBUILD_POINTS"))
     provisional = os.environ.get("PROVISIONAL") == "1"
     repair_1210 = os.environ.get("REPAIR_1210") == "1"
+    fill_gaps_mode = os.environ.get("FILL_GAPS") == "1"
     if not (repo and token):
         sys.exit("DATA_REPO und DATA_TOKEN muessen gesetzt sein.")
 
@@ -1100,7 +1260,7 @@ def main():
         return
 
     now_local = datetime.now(TZ)
-    if not force and not backfill_all and not rebuild_points:
+    if not force and not backfill_all and not rebuild_points and not fill_gaps_mode:
         if provisional:
             # Deckt das ganze moegliche Spieltag-Fenster ab (Fr 18 Uhr bis
             # Di 4 Uhr), weil Anstosszeiten von Spieltag zu Spieltag
@@ -1189,6 +1349,10 @@ def main():
           f"{len(hist_p)} Spielerzeilen, {len(hist_l)} Managerzeilen"
           + (f", davon {len(provisional_pending)} noch vorlaeufig fuer "
              f"Spieltag {provisional_pending[0]['nr']}" if provisional_pending else ""))
+
+    if fill_gaps_mode:
+        fill_gaps(repo, token, league, kb_email, kb_password, dry)
+        return
 
     if backfill_all:
         backfill_all_matchdays(repo, token, league, squad_players, hist_p,
@@ -1425,6 +1589,7 @@ def main():
             if sq and num(sq.get("purchase_price")) is not None else "",
             "owner": my_manager_name if is_squad else (base.get("owner_name") or ""),
             "final": PROVISIONAL_MARK if provisional else FINAL_MARK,
+            "matchday_minutes": ((live or {}).get("minutes") or {}).get(nr, ""),
         }
 
     new_p = []
