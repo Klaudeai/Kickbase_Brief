@@ -300,6 +300,25 @@ def current_season_matchdays(payload):
     return max(candidates, key=rank)
 
 
+def lineup_status(entry, minutes):
+    """Rolle am Spieltag aus "st" im performance-Endpunkt, gleiche Logik
+    wie lineup_status() in kickbase_history.py: st=5 Startelf, st=3
+    eingewechselt (immer mit Ereignis k=[8]), st=4 Bank (immer 0'), st=0/1
+    ohne Minuten gemeinsam als nicht_im_kader (nicht unterscheidbar)."""
+    st = entry.get("st")
+    if st == 5:
+        return "startelf"
+    if st == 3:
+        return "eingewechselt"
+    if st == 4:
+        return "bank"
+    if minutes:
+        return "eingesetzt"
+    if entry.get("mdst") == 2:
+        return "nicht_im_kader"
+    return None
+
+
 def compact_form(payload, n):
     """Letzte n Spieltage der laufenden Saison, flach. "mp" wird zu
     ganzen Minuten umgerechnet (siehe parse_minutes)."""
@@ -317,6 +336,9 @@ def compact_form(payload, n):
         minutes = parse_minutes(entry.get("mp"))
         if minutes is not None:
             rec["mp"] = minutes
+        status = lineup_status(entry, minutes)
+        if status:
+            rec["lineup_status"] = status
         if entry.get("md"):
             rec["md"] = entry.get("md")
         out.append(rec)
@@ -453,6 +475,11 @@ def derive_metrics(rec):
             rec["matchdays_counted"] = len(mins)
         if pts:
             rec["points_recent_avg"] = round(sum(pts) / len(pts), 1)
+        roles = [f.get("lineup_status") for f in form if f.get("lineup_status")]
+        if roles:
+            rec["starts_last_matchdays"] = roles.count("startelf")
+            rec["subs_last_matchdays"] = roles.count("eingewechselt")
+            rec["bench_last_matchdays"] = roles.count("bank")
 
     # A player with zero minutes across every recorded matchday is not
     # buyable regardless of what his status flag claims.

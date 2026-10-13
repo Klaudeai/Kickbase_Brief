@@ -73,7 +73,7 @@ on:
         type: string
         default: ""
       fill_gaps:
-        description: "Nachtrag: Einsatzminuten je Spieltag (alle Spieltage) und fehlende Spieltagspunkte ins Archiv fuellen"
+        description: "Nachtrag: Einsatzminuten, Startelf/Einwechslung je Spieltag (alle Spieltage) und fehlende Spieltagspunkte ins Archiv fuellen"
         type: boolean
         default: false
       repair_1210:
