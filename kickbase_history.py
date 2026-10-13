@@ -1099,6 +1099,85 @@ def rebuild_points_matchdays(repo, token, league, squad_players, hist_p,
         sys.exit("Reparatur nicht geschrieben.")
 
 
+# Spieltagspunkte Spieltag 4 je Manager, von Kai am 13.10. aus der Tabelle
+# der Kickbase-App abgelesen ("Tabelle #4"). Gegenprobe: Saisonpunkte nach
+# Spieltag 3 + diese Werte ergeben fuer alle 11 Manager exakt die
+# Spieltag-5-Punkte, die Kickbase selbst als "mdp" meldet.
+LIGA_MD4 = {
+    "nico": 1814, "Kai": 1180, "Paul Block": 1065, "Felix": 891,
+    "Clainsman": 836, "Jonnhji": 831, "MicheleFerra": 819,
+    "schwungzent": 788, "Aaron": 683, "1. FC Infantino": 631, "Maurice": 589,
+}
+
+
+def run_liga_nachtrag(repo, token, dry):
+    """Fuellt die Luecken in history_league.csv:
+      - Spieltag 1: matchday_points = season_points (erster Spieltag)
+      - Spieltag 4: komplette Zeilen aus LIGA_MD4 (season_points = Spieltag 3
+        + Spieltagspunkte, Platz daraus; Teamwert und Budget unbekannt, leer)
+      - Spieltag 5: matchday_points = season_points 5 - season_points 4
+    Idempotent: vorhandene Werte bleiben, ein zweiter Lauf aendert nichts."""
+    hist_l = parse_csv(gh_read(repo, token, "data/history_league.csv"), LEAGUE_FIELDS)
+    if not hist_l:
+        sys.exit("history_league.csv nicht lesbar, Abbruch.")
+    by_nr = {}
+    for r in hist_l:
+        by_nr.setdefault(str(r.get("nr")), []).append(r)
+    changed = 0
+
+    for r in by_nr.get("1", []):
+        if r.get("matchday_points", "") == "" and r.get("season_points", "") != "":
+            r["matchday_points"] = r["season_points"]
+            changed += 1
+
+    sp3 = {r["manager"]: int(r["season_points"]) for r in by_nr.get("3", [])
+           if r.get("season_points", "") != ""}
+    me3 = {r["manager"]: r.get("is_me", "") for r in by_nr.get("3", [])}
+    if not by_nr.get("4"):
+        missing = [m for m in LIGA_MD4 if m not in sp3]
+        if missing:
+            sys.exit(f"Manager ohne Spieltag-3-Zeile: {missing}, Abbruch.")
+        sp4 = {m: sp3[m] + LIGA_MD4[m] for m in LIGA_MD4}
+        stamp = datetime.now(TZ).isoformat(timespec="seconds")
+        ordered = sorted(sp4, key=lambda m: -sp4[m])
+        for rank, m in enumerate(ordered, 1):
+            hist_l.append({
+                "nr": "4", "archived_at": stamp, "rank": rank, "manager": m,
+                "season_points": sp4[m], "matchday_points": LIGA_MD4[m],
+                "team_value": "", "is_me": me3.get(m, ""), "budget": "",
+                "final": FINAL_MARK,
+            })
+            changed += 1
+        by_nr["4"] = [r for r in hist_l if str(r.get("nr")) == "4"]
+
+    sp4 = {r["manager"]: int(r["season_points"]) for r in by_nr.get("4", [])
+           if r.get("season_points", "") != ""}
+    for r in by_nr.get("5", []):
+        if r.get("matchday_points", "") == "" and r["manager"] in sp4 \
+                and r.get("season_points", "") != "":
+            r["matchday_points"] = int(r["season_points"]) - sp4[r["manager"]]
+            changed += 1
+
+    hist_l.sort(key=lambda r: (_nr_of(r), int(r.get("rank") or 99)))
+    print(f"LIGA_NACHTRAG: {changed} Werte ergaenzt")
+    for r in hist_l:
+        if str(r.get("nr")) in ("4", "5"):
+            print(f"  Spieltag {r['nr']}: {r['rank']:>2}. {r['manager']:16} "
+                  f"{r['season_points']:>5} gesamt, {r['matchday_points']:>5} am Spieltag")
+    if not changed:
+        print("Nichts zu tun, schon nachgetragen.")
+        return
+    if dry:
+        print("DRY_RUN, nichts geschrieben.")
+        return
+    good, err = gh_put(repo, token, "data/history_league.csv",
+                       render_csv(LEAGUE_FIELDS, hist_l),
+                       "Liga-Historie: Spieltag 4 und Spieltagspunkte 1/5 nachgetragen")
+    print(f"  {'OK  ' if good else 'FAIL'} data/history_league.csv" + (f" - {err}" if err else ""))
+    if not good:
+        sys.exit("Nachtrag nicht geschrieben.")
+
+
 def run_repair_1210(repo, token, dry):
     """Einmalreparatur der Archivschaeden rund um den 12.10.
 
@@ -1383,6 +1462,10 @@ def main():
     if repair_1210:
         # Ebenfalls reine CSV-Korrektur, siehe run_repair_1210().
         run_repair_1210(repo, token, dry)
+        return
+
+    if os.environ.get("LIGA_NACHTRAG") == "1":
+        run_liga_nachtrag(repo, token, dry)
         return
 
     now_local = datetime.now(TZ)
@@ -1763,7 +1846,15 @@ def main():
         # spl == league.pl kann bei einem Platzwechsel auf den falschen
         # Manager zeigen. Der Platzvergleich bleibt nur Rueckfall.
         is_me = (str(u.get("i")) == my_uid) if my_uid else (u.get("spl") == my_place)
-        md = (sp - prev_mgr[u["n"]]) if (sp is not None and u.get("n") in prev_mgr) else ""
+        # "mdp" in der Tabelle sind Kickbases eigene Spieltagspunkte des
+        # aktuellen Spieltags (am 13.10. fuer alle 11 Manager gegen das
+        # Archiv geprueft, exakt). Vorrang vor der Differenz zum Vortag, die
+        # bei einer Archivluecke mehrere Spieltage zusammenzaehlt oder bei
+        # Punktkorrekturen nur das Korrekturrauschen zeigt.
+        if num(u.get("mdp")) is not None:
+            md = num(u["mdp"])
+        else:
+            md = (sp - prev_mgr[u["n"]]) if (sp is not None and u.get("n") in prev_mgr) else ""
         new_l.append({
             "nr": nr,
             "archived_at": stamp,
