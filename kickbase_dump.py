@@ -321,9 +321,17 @@ def lineup_status(entry, minutes):
 
 
 def compact_form(payload, n):
-    """Letzte n Spieltage der laufenden Saison, flach. "mp" wird zu
-    ganzen Minuten umgerechnet (siehe parse_minutes)."""
-    series = current_season_matchdays(payload)[-n:]
+    """Letzte n GESPIELTE Spieltage der laufenden Saison, flach. "mp" wird
+    zu ganzen Minuten umgerechnet (siehe parse_minutes).
+
+    Die Saisonliste enthaelt auch alle kommenden Spieltage bis Saisonende
+    (mdst = 0, Termine bis Mai). Ohne Filter landeten am 13.10. die
+    ungespielten Spieltage 30-34 in recent_form. Gezaehlt wird deshalb nur,
+    was abgepfiffen ist (mdst = 2) oder schon Einsatzminuten hat."""
+    season = current_season_matchdays(payload)
+    played = [e for e in season
+              if e.get("mdst") == 2 or parse_minutes(e.get("mp"))]
+    series = played[-n:]
     out = []
     for entry in series:
         rec = {
@@ -577,7 +585,11 @@ def _has_details(prev_players, pid):
     gekauft oder gelistet wurde, steht auch im naechsten Schnelllauf-Stand
     noch ohne Details drin und muss trotzdem nachgeladen werden."""
     old = prev_players.get(str(pid))
-    return bool(old and old.get("mv_history"))
+    if not (old and old.get("mv_history")):
+        return False
+    # recent_form vom 13.10. mit ungespielten Spieltagen (mdst = 0, siehe
+    # compact_form) gilt als veraltet und wird einmal neu geholt.
+    return not any(f.get("mdst") == 0 for f in (old.get("recent_form") or []))
 
 
 def index_by_id(payload):
