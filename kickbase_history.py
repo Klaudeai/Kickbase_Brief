@@ -31,6 +31,10 @@ Zeilen hat ihn uebersehen, der naechste Lauf kam wieder auf 4 - und hat
 Spieltag 5 in die Zeilen von Spieltag 4 geschrieben, inklusive einer
 Einsatzzeit-Differenz ueber zwei Spieltage. Eine gezaehlte Nummer ist nur
 so gut wie die Lueckenlosigkeit der Laeufe, eine gelesene nicht.
+Nachtrag 20.10.: "ph" enthaelt nur die letzten FUENF Spieltage, seine Laenge
+blieb ab Spieltag 6 bei 5 stehen. Spieltagsnummer und Punkte je Spieltag
+kommen deshalb jetzt aus dem performance-Endpunkt (season_ph()), der jeden
+Spieltag mit seiner Nummer nennt.
 
 Woher die Saisonpunkte kommen:
   - Fuer die eigenen 13 Kaderspieler direkt aus data/squad.json (Feld p).
@@ -406,16 +410,16 @@ def kb_fetch_minutes(session, lid, pid, debug=False):
         r = session.get(f"{KB_BASE}/leagues/{lid}/players/{pid}/performance",
                         timeout=KB_TIMEOUT)
     except Exception:
-        return {}, {}
+        return {}, {}, {}
     if debug:
         print(f"DEBUG performance erster Spieler (id={pid}) status={r.status_code}")
     if r.status_code != 200:
-        return {}, {}
+        return {}, {}, {}
     try:
         payload = r.json()
     except Exception:
-        return {}, {}
-    minutes_by_day, lineup_by_day = {}, {}
+        return {}, {}, {}
+    minutes_by_day, lineup_by_day, points_by_day = {}, {}, {}
     season = current_season_matchdays(payload)
     if debug:
         # Nur die laufende Saison, die ist kurz genug fuer das Log.
@@ -433,10 +437,31 @@ def kb_fetch_minutes(session, lid, pid, debug=False):
         status = lineup_status(e, minutes)
         if status:
             lineup_by_day[day] = status
+        if e.get("mdst") == 2:
+            # Abgepfiffener Spieltag: Punkte, oder None = nicht eingesetzt.
+            points_by_day[day] = num(e.get("p"))
     if debug:
         print(f"DEBUG Minuten je Spieltag: {minutes_by_day}")
         print(f"DEBUG Rolle je Spieltag: {lineup_by_day}")
-    return minutes_by_day, lineup_by_day
+        print(f"DEBUG Punkte je Spieltag: {points_by_day}")
+    return minutes_by_day, lineup_by_day, points_by_day
+
+
+def season_ph(info):
+    """Punkte je Spieltag der laufenden Saison, chronologisch (Index 0 =
+    Spieltag 1), im Format von "ph": {"hp": gespielt, "p": Punkte}.
+
+    Quelle ist der performance-Endpunkt, NICHT mehr "ph" aus dem Detail-
+    Endpunkt: "ph" enthaelt nur die LETZTEN FUENF Spieltage. Bis Spieltag 5
+    fiel das nicht auf, ab Spieltag 6 hatte jeder Spieler weiterhin genau
+    fuenf Eintraege - die Spieltagsnummer blieb bei 5 haengen und Spieltag 6
+    wurde am 18.-20.10. nicht archiviert. performance nennt jeden Spieltag
+    mit seiner Nummer, das ist eindeutig."""
+    pts = info.get("day_points") or {}
+    if not pts:
+        return []
+    return [{"hp": pts[d] is not None, "p": pts[d]} if d in pts else {"hp": False}
+            for d in range(1, max(pts) + 1)]
 
 
 def kb_fetch_pool_points(session, lid, player_ids):
@@ -471,10 +496,11 @@ def kb_fetch_pool_points(session, lid, player_ids):
                 season = d.get("tp")
                 if season is None:
                     season = d.get("p")
-                minutes, lineup = kb_fetch_minutes(session, lid, pid,
-                                                   debug=(idx == 1 and debug_first))
+                minutes, lineup, day_points = kb_fetch_minutes(
+                    session, lid, pid, debug=(idx == 1 and debug_first))
                 points[pid] = {"p": season, "ap": d.get("ap"), "ph": d.get("ph") or [],
-                               "sec": d.get("sec"), "minutes": minutes, "lineup": lineup}
+                               "sec": d.get("sec"), "minutes": minutes, "lineup": lineup,
+                               "day_points": day_points}
             else:
                 failed.append(pid)
         except Exception:
@@ -576,14 +602,14 @@ def last_value_by_id(rows, field, before_nr=None):
 def matchday_number_from_ph(pool_points):
     """Kickbases eigene Spieltagszaehlung, abgelesen statt hochgezaehlt.
 
-    "ph" enthaelt genau einen Eintrag je bisher gespieltem Spieltag dieser
-    Saison - die Laenge der Liste IST damit die aktuelle Spieltagsnummer.
-    Genommen wird das Maximum ueber alle abgefragten Spieler, weil ein
-    gerade erst in die Liga gewechselter Spieler eine kuerzere Liste haben
-    kann. Gibt (nummer, wie viele Spieler diese Laenge haben, wie viele
-    Spieler ueberhaupt eine Historie geliefert haben) zurueck, oder
-    (None, 0, 0) wenn nichts abrufbar war."""
-    lengths = [len(info.get("ph") or []) for info in pool_points.values()]
+    Laenge der Saisonliste aus season_ph(), also der hoechste abgepfiffene
+    Spieltag laut performance-Endpunkt. (Bis 20.10. die Laenge von "ph" aus
+    dem Detail-Endpunkt - die ist aber auf fuenf Eintraege begrenzt, siehe
+    season_ph.) Genommen wird das Maximum ueber alle abgefragten Spieler.
+    Gibt (nummer, wie viele Spieler diese Laenge haben, wie viele Spieler
+    ueberhaupt eine Historie geliefert haben) zurueck, oder (None, 0, 0)
+    wenn nichts abrufbar war."""
+    lengths = [len(season_ph(info)) for info in pool_points.values()]
     lengths = [n for n in lengths if n > 0]
     if not lengths:
         return None, 0, 0
@@ -711,7 +737,7 @@ def backfill_all_matchdays(repo, token, league, squad_players, hist_p,
         # "ph" liefert Kickbase NEUESTER SPIELTAG ZUERST (Index 0 = aktueller
         # Spieltag), nicht chronologisch. Umgedreht entspricht Index 0 dann
         # Spieltag 1.
-        ph = list(reversed(info.get("ph") or []))
+        ph = season_ph(info)
         base = base_by_id.get(pid) or {}
         mv = num(base.get("mv"))
 
@@ -1005,7 +1031,7 @@ def rebuild_points_matchdays(repo, token, league, squad_players, hist_p,
     rows_by_key = {(str(r.get("nr")), r.get("player_id")): r for r in hist_p}
     wanted = (sorted({_nr_of(r) for r in hist_p if _nr_of(r)}
                      | {i + 1 for info in detail.values()
-                        for i in range(len(info.get("ph") or []))})
+                        for i in range(len(season_ph(info)))})
               if targets == "all" else list(targets))
 
     updated = created = 0
@@ -1016,7 +1042,7 @@ def rebuild_points_matchdays(repo, token, league, squad_players, hist_p,
             continue
         # "ph" kommt neuester Spieltag zuerst, umgedreht ist Index 0 der
         # erste Spieltag (siehe backfill_all_matchdays).
-        ph = list(reversed(info.get("ph") or []))
+        ph = season_ph(info)
         if not ph:
             continue
         base = base_by_id.get(pid) or {}
@@ -1380,7 +1406,7 @@ def fill_gaps(repo, token, league, kb_email, kb_password, dry,
         if nr_r in lineup and r.get("lineup_status", "") != lineup[nr_r]:
             r["lineup_status"] = lineup[nr_r]
             filled_lineup += 1
-        ph = list(reversed(info.get("ph") or []))
+        ph = season_ph(info)
         if r.get("matchday_points", "") == "" and 0 < nr_r <= len(ph):
             entry = ph[nr_r - 1]
             md = entry["p"] if entry.get("hp") and entry.get("p") is not None else 0
@@ -1745,9 +1771,9 @@ def main():
             season = num(live.get("p"))
             ap = num(live.get("ap"))
             sec = num(live.get("sec"))
-            # "ph" kommt neuester Spieltag zuerst, umgedreht entspricht
-            # Index 0 dann Spieltag 1 (siehe backfill_all_matchdays).
-            for i, entry in enumerate(reversed(live.get("ph") or [])):
+            # Punkte je Spieltag aus dem performance-Endpunkt, Index 0 =
+            # Spieltag 1 (siehe season_ph, "ph" reicht nur fuenf Spieltage).
+            for i, entry in enumerate(season_ph(live)):
                 ph_by_nr[i + 1] = entry
         mv = num(base.get("mv"))
         md = None
