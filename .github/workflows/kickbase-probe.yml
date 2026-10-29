@@ -1,25 +1,28 @@
 name: Kickbase Pruefabruf v4 (nur lesend)
 
 # Laeuft nur bei Push auf den Arbeitsbranch und nur, wenn sich das
-# Pruefskript aendert. Schreibt nichts, Ausgabe nur im Log.
+# Pruefskript oder der App-Test aendert. Schreibt nichts, Ausgabe nur im Log.
 on:
   push:
     branches: [claude/check-tab-expectations-results-aljmzq]
-    paths: [probe_v4.py, .github/workflows/kickbase-probe.yml]
+    paths: [probe_v4.py, tools/apptest/**, .github/workflows/kickbase-probe.yml]
 
 jobs:
-  probe:
+  apptest:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: "3.12"
-      - run: pip install requests
-      - name: Pruefabruf
+          node-version: "22"
+      - name: Playwright
+        working-directory: tools/apptest
+        run: npm init -y >/dev/null && npm i playwright@1.56.1 >/dev/null && npx playwright install --with-deps chromium >/dev/null
+      - name: App mit echten Daten starten
+        working-directory: tools/apptest
         env:
           KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
           KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
           KICKBASE_LEAGUE_NAME: ${{ secrets.KICKBASE_LEAGUE_NAME }}
-        run: python -u probe_v4.py
+        run: node run.mjs
