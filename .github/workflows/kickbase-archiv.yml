@@ -47,10 +47,9 @@ on:
       aktion:
         description: "Was soll passieren?"
         type: choice
-        default: "Liga-Historie nachtragen (Spieltag 4 aus App)"
+        default: "Luecken fuellen (Minuten, Startelf, Tore, Punkte)"
         options:
-          - "Liga-Historie nachtragen (Spieltag 4 aus App)"
-          - "Luecken fuellen (Minuten, Startelf, Punkte)"
+          - "Luecken fuellen (Minuten, Startelf, Tore, Punkte)"
           - "Vorschau Luecken fuellen (schreibt nichts)"
           - "Normaler Archivlauf"
 

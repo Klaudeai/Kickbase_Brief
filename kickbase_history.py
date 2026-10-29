@@ -186,6 +186,10 @@ PLAYER_FIELDS = [
     # startelf, eingewechselt, bank, nicht_im_kader (oder eingesetzt, wenn
     # Minuten da sind, aber "st" unbekannt). Siehe lineup_status().
     "lineup_status",
+    # Seit 29.10.: Tore und Vorlagen je Spieltag aus "k" im performance-
+    # Endpunkt (1 = Tor, 3 = Vorlage, Pruefabruf vom 29.10.), ohne
+    # zusaetzliche Abfrage. Trennt Torglueck von stabiler Grundleistung.
+    "goals", "assists",
 ]
 LEAGUE_FIELDS = [
     "nr", "archived_at", "rank", "manager", "season_points",
@@ -410,16 +414,17 @@ def kb_fetch_minutes(session, lid, pid, debug=False):
         r = session.get(f"{KB_BASE}/leagues/{lid}/players/{pid}/performance",
                         timeout=KB_TIMEOUT)
     except Exception:
-        return {}, {}, {}
+        return {}, {}, {}, {}, {}
     if debug:
         print(f"DEBUG performance erster Spieler (id={pid}) status={r.status_code}")
     if r.status_code != 200:
-        return {}, {}, {}
+        return {}, {}, {}, {}, {}
     try:
         payload = r.json()
     except Exception:
-        return {}, {}, {}
+        return {}, {}, {}, {}, {}
     minutes_by_day, lineup_by_day, points_by_day = {}, {}, {}
+    goals_by_day, assists_by_day = {}, {}
     season = current_season_matchdays(payload)
     if debug:
         # Nur die laufende Saison, die ist kurz genug fuer das Log.
@@ -440,11 +445,14 @@ def kb_fetch_minutes(session, lid, pid, debug=False):
         if e.get("mdst") == 2:
             # Abgepfiffener Spieltag: Punkte, oder None = nicht eingesetzt.
             points_by_day[day] = num(e.get("p"))
+            k = e.get("k") if isinstance(e.get("k"), list) else []
+            goals_by_day[day] = k.count(1)
+            assists_by_day[day] = k.count(3)
     if debug:
         print(f"DEBUG Minuten je Spieltag: {minutes_by_day}")
         print(f"DEBUG Rolle je Spieltag: {lineup_by_day}")
         print(f"DEBUG Punkte je Spieltag: {points_by_day}")
-    return minutes_by_day, lineup_by_day, points_by_day
+    return minutes_by_day, lineup_by_day, points_by_day, goals_by_day, assists_by_day
 
 
 def season_ph(info):
@@ -496,11 +504,12 @@ def kb_fetch_pool_points(session, lid, player_ids):
                 season = d.get("tp")
                 if season is None:
                     season = d.get("p")
-                minutes, lineup, day_points = kb_fetch_minutes(
+                minutes, lineup, day_points, goals, assists = kb_fetch_minutes(
                     session, lid, pid, debug=(idx == 1 and debug_first))
                 points[pid] = {"p": season, "ap": d.get("ap"), "ph": d.get("ph") or [],
                                "sec": d.get("sec"), "minutes": minutes, "lineup": lineup,
-                               "day_points": day_points}
+                               "day_points": day_points, "goals": goals,
+                               "assists": assists}
             else:
                 failed.append(pid)
         except Exception:
@@ -1406,6 +1415,11 @@ def fill_gaps(repo, token, league, kb_email, kb_password, dry,
         if nr_r in lineup and r.get("lineup_status", "") != lineup[nr_r]:
             r["lineup_status"] = lineup[nr_r]
             filled_lineup += 1
+        for col in ("goals", "assists"):
+            vals = info.get(col) or {}
+            if nr_r in vals and str(r.get(col, "")) != str(vals[nr_r]):
+                r[col] = vals[nr_r]
+                filled_lineup += 1
         ph = season_ph(info)
         if r.get("matchday_points", "") == "" and 0 < nr_r <= len(ph):
             entry = ph[nr_r - 1]
@@ -1637,9 +1651,13 @@ def main():
                    if num(p.get("p")) is not None
                    and str(p.get("i")) in squad_prev
                    and abs(num(p["p"]) - squad_prev[str(p.get("i"))]) > 0.001]
+        # Nur STEIGENDE Saisonpunkte zaehlen als neuer Spieltag. Beim
+        # Liga-Reset zur Saisonhaelfte fallen sie auf (fast) 0 - das ist kein
+        # neuer Spieltag und darf den letzten nicht mit 0 Punkten
+        # ueberschreiben.
         mgr_changed = any(
             num(u.get("sp")) is not None and u.get("n") in base_mgr
-            and abs(num(u["sp"]) - base_mgr[u["n"]]) > 0.001
+            and num(u["sp"]) - base_mgr[u["n"]] > 0.001
             for u in ranking
         )
         if not changed and not mgr_changed:
@@ -1843,6 +1861,8 @@ def main():
             "final": PROVISIONAL_MARK if provisional else FINAL_MARK,
             "matchday_minutes": ((live or {}).get("minutes") or {}).get(nr, ""),
             "lineup_status": ((live or {}).get("lineup") or {}).get(nr, ""),
+            "goals": ((live or {}).get("goals") or {}).get(nr, ""),
+            "assists": ((live or {}).get("assists") or {}).get(nr, ""),
         }
 
     new_p = []
@@ -1881,6 +1901,9 @@ def main():
             md = num(u["mdp"])
         else:
             md = (sp - prev_mgr[u["n"]]) if (sp is not None and u.get("n") in prev_mgr) else ""
+            # Negative Differenz = Liga-Reset dazwischen, nicht berechenbar
+            if md != "" and md < 0:
+                md = ""
         new_l.append({
             "nr": nr,
             "archived_at": stamp,
