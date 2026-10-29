@@ -1264,7 +1264,8 @@ RENDER.planer=function(root){
   const cmp=compareCard(sc,base); cmp.classList.add("cmpcard"); colR.appendChild(cmp);
 
   /* Elf */
-  if(optBy()==="raw") ensureRaw(c.team.map(p=>p.id));
+  if(S.archive&&!S.rawPre){ S.rawPre=true; setTimeout(()=>ensureRaw(S.squad.map(p=>p.id)),3000); }
+  else if(optBy()==="raw") ensureRaw(c.team.map(p=>p.id));
   colM.appendChild(pitchCard(sc,c));
 
   /* Verkaeufe und Kaeufe, am Handy danach der Vergleich */
@@ -1934,7 +1935,7 @@ async function loadOwners(){
       const mine=String(u.i)===String(S.user&&S.user.id);
       if(mine){ sq[u.i]=S.squad; continue; }
       const d=await soft(api("/leagues/"+S.league.id+"/managers/"+u.i+"/squad"));
-      sq[u.i]=((d&&d.it)||[]).map(x=>{ const n=normPlayer(x,"mgr"); const k=S.byId[n.id]; return k?Object.assign({},n,{mv:n.mv||k.mv,ap:n.ap||k.ap,name:k.name,short:k.short,pos:n.pos||k.pos,tid:n.tid||k.tid,team:k.team,d1:k.d1,d7:k.d7,prob:n.prob||k.prob,st:n.st||k.st}):n; });
+      sq[u.i]=((d&&d.it)||[]).map(x=>{ const n=normPlayer(x,"mgr"); const k=S.byId[n.id]; return k?Object.assign({},n,{mv:n.mv||k.mv,ap:n.ap||k.ap,name:k.name,short:k.short,pos:n.pos||k.pos,tid:n.tid||k.tid,team:k.team,d1:n.d1!=null?n.d1:k.d1,d7:n.d7!=null?n.d7:k.d7,prob:n.prob||k.prob,st:n.st||k.st}):n; });
       sq[u.i].forEach(x=>map[x.id]=u.n);
       await sleep(60);
     }
@@ -2224,6 +2225,30 @@ async function loadActivity(){
   S.actLoading=false; S.actDone=true; S._as=null;
   if(tab==="liga") render();
 }
+/* Besitzerverlauf der MVPs (transferHistory: t 0 = zugelost an u, t 2 mit u =
+   gekauft von u, t 2 ohne u = an Kickbase verkauft, t 4 = Saison-Reset).
+   Auto-Verkaeufe stehen dort nicht, der Besitzer davor aber schon. */
+async function loadMvpOwners(){
+  if(S.moLoading||S.moDone||!S.archRows) return;
+  S.moLoading=true; S.mvpHist=S.mvpHist||{};
+  for(const k of pastKickoffs()){
+    if(k.t+PAY_DELAY>Date.now()) continue;
+    const dp=dayPoints(k.day); if(!dp||!dp.mvp) continue;
+    const pid=String(dp.mvp);
+    if(!S.mvpHist[pid]){
+      const d=await soft(api("/leagues/"+S.league.id+"/players/"+pid+"/transferHistory?start=0"));
+      S.mvpHist[pid]=((d&&d.it)||[]).map(x=>({u:x.u?String(x.u):null,t:Date.parse(x.dt),k:num(x.t)})).sort((a,b)=>a.t-b.t);
+      await mvHistory(pid); await sleep(40);
+    }
+  }
+  S.moLoading=false; S.moDone=true; S._as=null;
+  if(tab==="liga") render();
+}
+function ownerAt(pid,t){
+  const h=(S.mvpHist||{})[pid]; if(!h) return undefined;
+  let o=null; h.forEach(x=>{ if(x.t<t) o=x.u; });
+  return o?S.ranking.find(u=>String(u.i)===o)||null:null;
+}
 function autoSales(){
   if(S._as) return S._as;
   const list=(S.autoSales||[]).slice();
@@ -2232,9 +2257,10 @@ function autoSales(){
     const dp=dayPoints(k.day); if(!dp||!dp.mvp) return;
     const pid=String(dp.mvp);
     if(list.some(a=>a.pid===pid&&Math.abs(a.t-pay)<3*864e5)) return;
-    let owner=null, last=-1;
+    let owner=ownerAt(pid,pay), last=-1;
+    if(owner===undefined){ owner=null;
     S.ranking.forEach(u=>{ const it=((S.transfers||{})[u.i]||{items:[]}).items.filter(x=>x.pid===pid&&Date.parse(x.dt)<pay).sort((a,b)=>Date.parse(a.dt)-Date.parse(b.dt));
-      const l=it[it.length-1]; if(l&&l.tty===1&&Date.parse(l.dt)>last){ last=Date.parse(l.dt); owner=u; } });
+      const l=it[it.length-1]; if(l&&l.tty===1&&Date.parse(l.dt)>last){ last=Date.parse(l.dt); owner=u; } }); }
     /* Zugeloste Spieler haben keinen Kauf: wer ihn aufgestellt hatte, besass ihn. */
     if(!owner) owner=S.ranking.find(u=>{ const lu=lineupOf(k.day,u.n); return lu&&lu.indexOf(pid)>-1&&
       !((S.transfers||{})[u.i]||{items:[]}).items.some(x=>x.pid===pid&&x.tty===2&&Date.parse(x.dt)<pay&&Date.parse(x.dt)>k.t); })||null;
@@ -2290,6 +2316,7 @@ RENDER.liga=function(root){
   if(!S.lhist) loadLeagueArchive().then(()=>{ if(tab==="liga") render(); });
   if(!S.archive) loadArchive().then(()=>{ if(tab==="liga") render(); });
   if(!S.actDone) loadActivity();
+  if(!S.moDone&&S.archRows) loadMvpOwners();
   recordLineups();
   if(!S.tcDone) loadTeamcenters();
   const nav=el("div","tools");
@@ -3681,7 +3708,7 @@ async function bootLeague(fresh){
   idle(()=>loadHistories().catch(()=>{}).then(()=>loadPlayers(fresh)).catch(()=>{}));
   loadArchive().then(()=>{ if(tab==="planer") render(); setTimeout(trackSnapshot,4000); });
 }
-$("#refreshBtn").onclick=async()=>{ cache.clear(); S.bidsP=null; S.bids=null; S.transfers=null; S.events=null; S.thDone=false; S.lhistP=null; S.lhist=null; S.myHistDone=false; S.owners=null; S.mgrSquads=null; S.tcDone=false; S.glDone=false; S.actDone=false; S._as=null; S.perf={}; S.mvHist={}; S.archive=null; S.archivePromise=null; toast("Lade neu …"); await bootLeague(true); toast("Aktualisiert"); };
+$("#refreshBtn").onclick=async()=>{ cache.clear(); S.bidsP=null; S.bids=null; S.transfers=null; S.events=null; S.thDone=false; S.lhistP=null; S.lhist=null; S.myHistDone=false; S.owners=null; S.mgrSquads=null; S.tcDone=false; S.glDone=false; S.actDone=false; S.moDone=false; S._as=null; S.perf={}; S.mvHist={}; S.archive=null; S.archivePromise=null; toast("Lade neu …"); await bootLeague(true); toast("Aktualisiert"); };
 $("#menuBtn").onclick=menuSheet;
 buildNav();
 (async function start(){

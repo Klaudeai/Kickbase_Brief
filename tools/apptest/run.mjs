@@ -28,11 +28,13 @@ await pg.evaluate(ln => { const b = [...document.querySelectorAll('#leagueList b
 await pg.waitForTimeout(8000);
 await pg.evaluate(() => { const b = [...document.querySelectorAll('[data-tab="liga"]')].find(x => x.offsetParent); b && b.click(); });
 for (let i = 0; i < 120; i++) {
-  const st = await pg.evaluate(() => ({ tr: !!S.transfers, ow: !!S.mgrSquads, ar: !!S.archive, lh: !!S.lhist, tc: !!S.tcDone, gl: !!S.glDone, ac: !!S.actDone }));
+  const st = await pg.evaluate(() => ({ tr: !!S.transfers, ow: !!S.mgrSquads, ar: !!S.archive, lh: !!S.lhist, tc: !!S.tcDone, gl: !!S.glDone, ac: !!S.actDone, mo: !!S.moDone }));
+  if (i === 15) await pg.evaluate(() => render());
   if (Object.values(st).every(Boolean)) break;
   if (i % 10 === 0) console.log('lade', JSON.stringify(st));
   await pg.waitForTimeout(3000);
 }
+await pg.evaluate(async () => { await loadRaw(S.squad.map(p => p.id)); });
 const out = await pg.evaluate(async () => {
   const lid = S.league.id, start = LS.get('startBudget.' + lid, S.leagueBudget || 50e6), t0 = leagueStart(), now = Date.now();
   const est = budgetEstimates();
@@ -56,7 +58,7 @@ const out = await pg.evaluate(async () => {
     updatesUntil: updatesUntil(S.kickoff), mvMode: mvMode(), histLoaded: S.histLoaded, rows, meBudget: S.budget, meRaw: est.rows.find(x => x.me).raw,
     autoSales: autoSales().map(a => [a.pn || a.pid, a.seller, Math.round(a.trp / 1e5) / 10, a.guess ? 'geschaetzt' : 'feed', new Date(a.t).toISOString().slice(0, 10)]),
     tcDays: Object.keys(S.tc || {}), goalsPlayers: Object.keys(S.goals || {}).length, archDays: Object.keys(S.archRows || {}).length,
-    squadMv: sq, eventTypes: Object.keys(et || {}).length, perfSample: pf && pf.slice(-3), rawSample: rd, rawAvgSquad: S.squad.slice(0, 5).map(p => [p.short, rawAvg(p.id)]) };
+    squadMv: sq, eventTypes: Object.keys(et || {}).length, perfSample: pf && pf.slice(-3), rawSample: rd, rawAvgSquad: S.squad.map(p => [p.short, p.ap, rawAvg(p.id) == null ? null : Math.round(rawAvg(p.id))]), mvpHist: Object.fromEntries(Object.entries(S.mvpHist || {}).map(([k, v]) => [k, v.filter(x => x.t > S.seasonStart - 864e5).map(x => [new Date(x.t).toISOString().slice(0, 10), x.u, x.k])])), rivalD1: Object.values(S.mgrSquads || {})[0].slice(0, 3).map(p => [p.short, p.d1, p.d7]) };
 });
 console.log(JSON.stringify(out, null, 1));
 console.log('Fehlgeschlagene Kickbase-Aufrufe', JSON.stringify(failed));
