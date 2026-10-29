@@ -329,6 +329,30 @@ def lineup_status(entry, minutes):
     return None
 
 
+# Spaetester Anstoss je Spieltag der laufenden Bundesliga-Saison, gesammelt
+# aus den performance-Abfragen des Volllaufs (jeder Spieler bringt alle 34
+# Termine seines Clubs mit, "md"). Daraus ergibt sich, wann Kickbase einen
+# Spieltag abrechnet, und welche Spieltage vor einem Liga-Reset lagen.
+MATCHDAY_KICKOFFS = {}
+
+
+def _iso_utc(v):
+    """Zeitstempel als vergleichbarer UTC-ISO-Text ("Z" -> "+00:00")."""
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).astimezone(
+            timezone.utc).isoformat()
+    except Exception:
+        return str(v)
+
+
+def note_kickoffs(payload):
+    for e in current_season_matchdays(payload):
+        day, md = e.get("day"), e.get("md")
+        if isinstance(day, int) and md:
+            if str(md) > MATCHDAY_KICKOFFS.get(day, ""):
+                MATCHDAY_KICKOFFS[day] = str(md)
+
+
 def compact_form(payload, n):
     """Letzte n GESPIELTE Spieltage der laufenden Saison, flach. "mp" wird
     zu ganzen Minuten umgerechnet (siehe parse_minutes).
@@ -533,6 +557,7 @@ def enrich_player(lid, pid, base_fields):
 
     perf = try_get(f"/leagues/{lid}/players/{pid}/performance", "performance")
     if perf:
+        note_kickoffs(perf)
         compact = compact_form(perf, PERF_MATCHDAYS)
         if compact:
             rec["recent_form"] = compact
@@ -1411,13 +1436,26 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
         # von selbst nach und Punktkorrekturen landen auch rueckwirkend.
         # Die Tabelle nennt keine Spieltagsnummer: hochzaehlen, bis ein
         # Spieltag noch keine Punkte hat (der erste ungespielte).
+        # Nach einem Liga-Reset zur Saisonhaelfte koennten die Spieltage davor
+        # leer zurueckkommen. Deshalb nicht beim ersten leeren Spieltag
+        # aufhoeren, sondern alle schon angepfiffenen abfragen (Termine aus
+        # den performance-Abfragen von Markt und Kader, die schon gelaufen
+        # sind); nur ohne Termine gilt weiter "erster leerer = Ende".
+        now_iso = datetime.now(timezone.utc).isoformat()
+        started_days = [d for d, md in MATCHDAY_KICKOFFS.items()
+                        if _iso_utc(md) <= now_iso]
+        last_started = max(started_days) if started_days else None
         lineup_rows = []
         for day in range(1, 35):
+            if last_started is not None and day > last_started:
+                break
             rk = try_get(f"/leagues/{lid}/ranking?dayNumber={day}", "ranking per day")
             us = [u for u in ((rk or {}).get("us") or []) if isinstance(u, dict)]
             if not any(isinstance(u.get("mdp"), (int, float)) and u.get("mdp")
                        for u in us):
-                break
+                if last_started is None:
+                    break
+                continue
             for u in us:
                 lp = u.get("lp") if isinstance(u.get("lp"), list) else []
                 lineup_rows.append({
@@ -1513,6 +1551,8 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
     }
     players_file = {"fetched_at": stamp, "players": pool,
                     "note": league["player_pool_note"]}
+    if not light:
+        league["_kickoffs"] = dict(MATCHDAY_KICKOFFS)
     return (league, market, squad, {"fetched_at": stamp, "rivals": rivals},
             players_file, new_state)
 
@@ -1594,7 +1634,7 @@ def get_gist_file(gist_id, token, filename):
 # rivals[].squad). Bis 13.10. hat jeder Schnellabruf league.json ohne sie
 # geschrieben, sie fehlten damit die meiste Zeit komplett.
 FULL_ONLY_LEAGUE_KEYS = (
-    "manager_budgets", "manager_budgets_note",
+    "manager_budgets", "manager_budgets_note", "budget_epoche",
     "bid_profiles", "bid_profiles_note", "ranking_note",
 )
 
@@ -1623,39 +1663,42 @@ def carry_full_league_fields(league, repo, repo_token, gist_id, gist_token):
               f"Stand {league['full_fields_fetched_at']}")
 
 
-# Spieltagsarchive, die nur nach Spieltagsnummer (nr) gefuehrt werden. Nach
-# einem Saison-Reset beginnt nr wieder bei 1 - ohne Umstellung wuerde die neue
-# Saison die alten Zeilen ueberschreiben und ab Spieltag 2 beide Saisons
-# mischen. Datumsbasierte Archive (Transfers, Gebote, Ereignisse,
-# Manager-Transfers) bleiben, die Budgetschaetzung filtert dort ohnehin nach
-# overview.dt.
+# Spieltagsarchive, die nur nach Spieltagsnummer (nr) gefuehrt werden. Zu
+# einer neuen BUNDESLIGA-Saison beginnt nr wieder bei 1 - ohne Umstellung
+# wuerde die neue Saison die alten Zeilen ueberschreiben. Ein Liga-Reset zur
+# Saisonhaelfte aendert die Bundesliga-Spieltage nicht (nach Spieltag 17
+# kommt 18), deshalb wird dort NICHT rotiert: die Archive laufen weiter, nur
+# die Kontostand-Schaetzung beginnt neu (siehe Liga-Epoche unten).
+# Erkennungsmerkmal fuer eine neue Bundesliga-Saison ist das Datum des
+# 1. Spieltags aus den performance-Terminen.
 SEASON_SCOPED_ARCHIVES = ("history_players.csv", "history_league.csv",
                           "history_lineups.csv")
 SEASON_MARKER = "data/_season.json"
 
 
-def rotate_season_archives(repo, token, season_start):
-    """Erkennt einen Saisonwechsel an overview.dt (Saisonstart laut Kickbase)
-    und verschiebt die Spieltagsarchive der alten Saison nach
-    data/saison_<alter Start>/. Danach starten sie leer. Idempotent: ohne
-    Wechsel passiert nichts, beim allerersten Lauf wird nur die Marke
-    gesetzt."""
-    if not season_start:
+def rotate_season_archives(repo, token, kickoffs):
+    """Verschiebt die Spieltagsarchive der alten Bundesliga-Saison nach
+    data/saison_<alter 1. Spieltag>/, wenn sich der Termin des 1. Spieltags
+    aendert. Idempotent: ohne Wechsel passiert nichts, beim allerersten Lauf
+    wird nur die Marke gesetzt. Ohne Termine (performance fehlgeschlagen)
+    passiert ebenfalls nichts."""
+    first = str((kickoffs or {}).get(1) or "")[:10]
+    if not first:
         return
     marker = get_repo_file(repo, token, SEASON_MARKER) or {}
-    old = marker.get("season_start")
-    if old == season_start:
+    old = marker.get("bundesliga_spieltag1")
+    if old == first:
         return
     if not old:
-        put_file(repo, token, SEASON_MARKER,
-                 json.dumps({"season_start": season_start}, indent=1))
-        print(f"  Saisonmarke gesetzt: {season_start}")
+        marker["bundesliga_spieltag1"] = first
+        put_file(repo, token, SEASON_MARKER, json.dumps(marker, indent=1))
+        print(f"  Saisonmarke gesetzt: 1. Spieltag {first}")
         return
-    if str(season_start) < str(old):
-        print(f"  Saisonstart {season_start} aelter als Marke {old}, ignoriert.")
+    if first < old:
+        print(f"  1. Spieltag {first} aelter als Marke {old}, ignoriert.")
         return
-    folder = f"data/saison_{str(old)[:10]}"
-    print(f"\n=== SAISONWECHSEL: {old} -> {season_start}, Archive nach {folder}/ ===")
+    folder = f"data/saison_{old}"
+    print(f"\n=== NEUE BUNDESLIGA-SAISON: {old} -> {first}, Archive nach {folder}/ ===")
     for name in SEASON_SCOPED_ARCHIVES:
         text = get_repo_text(repo, token, f"data/{name}")
         if not text.strip():
@@ -1668,7 +1711,124 @@ def rotate_season_archives(repo, token, season_start):
         put_file(repo, token, f"data/{name}", header)
         print(f"  {name} gesichert und geleert")
     put_file(repo, token, SEASON_MARKER,
-             json.dumps({"season_start": season_start, "previous": old}, indent=1))
+             json.dumps({"bundesliga_spieltag1": first, "previous": old}, indent=1))
+
+
+# --------------------------------------------------------------------------
+# Liga-Epoche: ab wann zaehlt das Geld?
+# --------------------------------------------------------------------------
+# Die Liga "Saunaclub" wird zur Saisonhaelfte zurueckgesetzt (Kai, 29.10.;
+# overview zeigt isr=true, rsn=1). Danach starten alle wieder mit dem
+# Startbudget, alles Geld davor zaehlt nicht mehr. Die Schaetzung rechnet
+# deshalb ab dem Beginn der laufenden EPOCHE, nicht ab Saisonstart.
+#
+# Ein Reset gilt als erkannt, sobald EINES davon eintritt:
+#   1. overview.dt (Ligastart laut Kickbase) springt nach vorn -> exakt
+#   2. overview.rsn (vermutlich Rundenzaehler) aendert sich
+#   3. die Saisonpunkte der meisten Manager fallen gegenueber dem Archiv
+# Bei 2./3. ist der genaue Zeitpunkt unbekannt. Er liegt zwischen der
+# letzten Abrechnung vor dem Reset und jetzt; gewaehlt wird der Zeitpunkt in
+# diesem Fenster, bei dem Kais geschaetzter Kontostand am besten zu seinem
+# echten passt (Kandidaten: Fensterbeginn und jede seiner Transaktionen).
+# Die Epoche wird in data/_epoche.json festgehalten, damit spaetere Laeufe
+# nicht neu raten.
+EPOCH_MARKER = "data/_epoche.json"
+
+
+def _payout_of_day(kickoffs, day):
+    k = _ts((kickoffs or {}).get(day))
+    return _payout_time(k) if k else None
+
+
+def _days_paid_before(kickoffs, t):
+    """Hoechster Spieltag, der vor Zeitpunkt t schon abgerechnet war."""
+    best = 0
+    for d in (kickoffs or {}):
+        pt = _payout_of_day(kickoffs, d)
+        if pt and pt <= t:
+            best = max(best, d)
+    return best
+
+
+def detect_epoch(repo, token, overview, ranking_users, hist_league, kickoffs,
+                 now, kai_zeiten=(), kai_abweichung=None):
+    """Liefert die laufende Epoche {"start", "nach_spieltag", ...} und haelt
+    sie in data/_epoche.json fest. Nur bei unscharfem Zeitpunkt gebraucht:
+    kai_zeiten = Zeitpunkte von Kais Transaktionen, kai_abweichung(start,
+    nach_spieltag) = geschaetzter minus echter Kontostand (oder None)."""
+    ov = overview or {}
+    dt = ov.get("dt")
+    rsn = ov.get("rsn")
+    marker = (get_repo_file(repo, token, EPOCH_MARKER) if repo and token else None) or {}
+    epochs = list(marker.get("epochen") or [])
+    if not epochs and not dt:
+        return None
+    if not epochs:
+        epochs = [{"start": dt, "nach_spieltag": 0, "rsn": rsn,
+                   "quelle": "overview.dt (Saisonstart)"}]
+    cur = epochs[-1]
+
+    grund = None
+    if dt and _ts(dt) and _ts(cur.get("start")) and _ts(dt) > _ts(cur["start"]) \
+            + timedelta(hours=1):
+        grund = "overview.dt"
+    elif rsn is not None and cur.get("rsn") is not None and rsn != cur.get("rsn"):
+        grund = "overview.rsn"
+    else:
+        last_nr = max((int(r["nr"]) for r in hist_league
+                       if str(r.get("nr", "")).isdigit()), default=None)
+        if last_nr is not None and last_nr > cur.get("nach_spieltag", 0):
+            prev_sp = {r.get("manager"): _f(r.get("season_points"))
+                       for r in hist_league if str(r.get("nr")) == str(last_nr)}
+            vergleich = [(prev_sp.get(u.get("n")), _f(u.get("sp")))
+                         for u in (ranking_users or [])
+                         if prev_sp.get(u.get("n")) is not None and _f(u.get("sp")) is not None]
+            gefallen = sum(1 for a, b in vergleich if b < a - 50)
+            if vergleich and gefallen * 2 > len(vergleich):
+                grund = f"Saisonpunkte gefallen ({gefallen}/{len(vergleich)} Manager)"
+
+    if grund:
+        if grund == "overview.dt":
+            start = _ts(dt)
+            nach = _days_paid_before(kickoffs, start)
+            quelle = "overview.dt (exakt)"
+        else:
+            nach = _days_paid_before(kickoffs, now)
+            lo = max(filter(None, [_payout_of_day(kickoffs, nach), _ts(cur.get("start"))]),
+                     default=now)
+            # Kandidat k heisst: alles ab k zaehlt. Jeder Tagesbeginn (der
+            # Login-Bonus zaehlt tageweise) und eine Sekunde vor jeder
+            # Transaktion Kais. Gewaehlt wird der FRUEHESTE Kandidat, der
+            # praktisch so gut passt wie der beste - ein zu spaeter Beginn
+            # wuerfe Transfers der Rivalen direkt nach dem Reset heraus.
+            kandidaten = {lo}
+            tag = datetime(lo.year, lo.month, lo.day, tzinfo=timezone.utc) + timedelta(days=1)
+            while tag <= now:
+                kandidaten.add(tag)
+                tag += timedelta(days=1)
+            kandidaten |= {z - timedelta(seconds=1) for z in kai_zeiten if z and lo < z <= now}
+            start, quelle = lo, f"{grund}, Zeitpunkt = Abrechnung Spieltag {nach}"
+            if kai_abweichung and len(kandidaten) > 1:
+                bewertet = [(abs(a), k) for k in sorted(kandidaten)
+                            if (a := kai_abweichung(k, nach)) is not None]
+                if bewertet:
+                    best = min(a for a, _ in bewertet)
+                    start = min(k for a, k in bewertet if a <= best + 150_000)
+                    quelle = (f"{grund}, Zeitpunkt an Kais Kontostand geeicht "
+                              f"(Rest {round(best):,} EUR)")
+        neu = {"start": start.isoformat(), "nach_spieltag": nach, "rsn": rsn,
+               "quelle": quelle, "erkannt_am": now.isoformat()}
+        epochs.append(neu)
+        print(f"\n=== LIGA-RESET ERKANNT ({quelle}): Geld zaehlt ab {neu['start']}, "
+              f"Spieltage bis {nach} nicht mehr ===")
+        cur = neu
+    elif cur.get("rsn") is None and rsn is not None:
+        cur["rsn"] = rsn
+
+    marker = {"epochen": epochs}
+    if repo and token and marker != (get_repo_file(repo, token, EPOCH_MARKER) or {}):
+        put_file(repo, token, EPOCH_MARKER, json.dumps(marker, indent=1))
+    return cur
 
 
 def load_prev(name, repo, repo_token, gist_id, gist_token):
@@ -1985,22 +2145,37 @@ def _stufe(wert, tabelle):
 def build_manager_budgets_v2(managers, overview, mgr_transfers, hist_transfers,
                              hist_league, hist_players, lineups, schedule,
                              now, max_squad_size, max_players_per_club,
-                             own_name=None, own_budget=None):
-    season_start = _ts((overview or {}).get("dt"))
+                             own_name=None, own_budget=None, epoch=None,
+                             kickoffs=None):
+    # Gerechnet wird ab Beginn der laufenden Epoche (Saisonstart oder
+    # letzter Liga-Reset, siehe detect_epoch); Spieltage bis nach_spieltag
+    # gehoeren zur alten Epoche und zaehlen nicht.
+    season_start = _ts((epoch or {}).get("start") or (overview or {}).get("dt"))
+    nach = int((epoch or {}).get("nach_spieltag") or 0)
     start_budget = _f((overview or {}).get("b")) or 50_000_000
     if not season_start:
         return []
 
     # ---- welche Spieltage sind abgerechnet? ----
+    # Bevorzugt ueber den spaetesten Anstoss je Spieltag (performance-
+    # Termine): abgerechnet ist ein Spieltag ab dem Montag danach ~17:45 UTC.
+    # Ohne Termin der alte Weg ueber den laufenden Spieltag.
     cur = (schedule or {}).get("current_matchday") or {}
     cur_day = cur.get("day")
     paid_days = set()
     days_known = {int(r["nr"]) for r in hist_league if str(r.get("nr", "")).isdigit()}
     days_known |= {int(r["nr"]) for r in lineups if str(r.get("nr", "")).isdigit()}
     for d in days_known:
-        if cur_day is None or d < cur_day:
+        if d <= nach:
+            continue
+        pt = _payout_of_day(kickoffs, d)
+        if pt is not None:
+            if pt <= now:
+                paid_days.add(d)
+        elif cur_day is None or d < cur_day:
             paid_days.add(d)
-    if cur_day and cur.get("all_finished") and _ts(cur.get("last_kickoff")):
+    if cur_day and cur_day > nach and _payout_of_day(kickoffs, cur_day) is None \
+            and cur.get("all_finished") and _ts(cur.get("last_kickoff")):
         if now >= _payout_time(_ts(cur["last_kickoff"])):
             paid_days.add(cur_day)
 
@@ -2070,7 +2245,8 @@ def build_manager_budgets_v2(managers, overview, mgr_transfers, hist_transfers,
                     erfolge_detail[n].append(f"ST{nr} Tormaschine +{ERFOLG_TORMASCHINE:,}")
 
     # ---- MVP-Auto-Verkaeufe: Feed-Archiv, aeltere Spieltage rekonstruiert ----
-    autos = [t for t in hist_transfers if t.get("kind") == "auto_verkauf_mvp"]
+    autos = [t for t in hist_transfers if t.get("kind") == "auto_verkauf_mvp"
+             and _ts(t.get("at")) and _ts(t["at"]) >= season_start]
     # Welche MVP-Verkaeufe stehen schon im Feed-Archiv? Je Spieler zaehlen:
     # der Feed deckt die JUENGSTEN Spieltage ab (er reicht ~30 Tage zurueck
     # und waechst ab da nach vorn). Ist Olise zweimal MVP gewesen, aber nur
@@ -2113,7 +2289,8 @@ def build_manager_budgets_v2(managers, overview, mgr_transfers, hist_transfers,
     rows = []
     for m in managers:
         n = m.get("name")
-        mine = [t for t in mgr_transfers if t.get("manager") == n]
+        mine = [t for t in mgr_transfers if t.get("manager") == n
+                and _ts(t.get("at")) and _ts(t["at"]) >= season_start]
         kaeufe = sum(_f(t.get("price")) or 0 for t in mine if t.get("kind") == "kauf")
         verkaeufe = sum(_f(t.get("price")) or 0 for t in mine if t.get("kind") == "verkauf")
         mvp_feed = sum(_f(t.get("price")) or 0 for t in autos if t.get("seller") == n)
@@ -2161,6 +2338,13 @@ def build_manager_budgets_v2(managers, overview, mgr_transfers, hist_transfers,
             row["budget_echt"] = round(own_budget)
             row["abweichung"] = round(budget_est - own_budget)
         rows.append(row)
+    # Kai ist die Probe aufs Exempel: liegt seine Schaetzung mehr als 3 Mio
+    # neben dem echten Kontostand, stimmt irgendwo eine Annahme nicht (z. B.
+    # direkt nach einem Reset) - dann gelten alle Zahlen als unsicher.
+    kai = next((r for r in rows if "abweichung" in r), None)
+    if kai and abs(kai["abweichung"]) > 3_000_000:
+        for r in rows:
+            r["budget_est_confidence"] = "unsicher"
     return rows
 
 
@@ -2684,9 +2868,9 @@ def main():
     transfers_full = league.pop("_transfers_full", [])
     league["dump_mode"] = mode
 
+    kickoffs = league.pop("_kickoffs", None) or {}
     if mode == "full" and data_repo and data_token:
-        rotate_season_archives(data_repo, data_token,
-                               (league.get("overview") or {}).get("dt"))
+        rotate_season_archives(data_repo, data_token, kickoffs)
 
     # ---- manager_budgets: Budget-/Gebotsschaetzung je Manager (Kai, 24.09.,
     # Feature-Request). Braucht rivals[].squad, das nur im Volllauf gefuellt
@@ -2709,17 +2893,6 @@ def main():
         hist_p_rows_for_budget = (
             list(csv.DictReader(io.StringIO(hist_p_text))) if hist_p_text.strip() else []
         )
-        tracking_start = None
-        for r in hist_p_rows_for_budget:
-            at = r.get("archived_at")
-            if not at:
-                continue
-            try:
-                d = datetime.fromisoformat(str(at).replace("Z", "+00:00")).date()
-            except Exception:
-                continue
-            if tracking_start is None or d < tracking_start:
-                tracking_start = d
         managers = []
         if ident.get("manager_name"):
             managers.append({
@@ -2741,7 +2914,10 @@ def main():
                 "squad": r.get("squad") or [],
                 "team_value": (r.get("ranking") or {}).get("tv"),
             })
-        if managers and tracking_start:
+        # Bewusst ohne Bedingung an history_players.csv: zu Saisonbeginn (und
+        # nach einer Rotation) ist die Datei leer, die Schaetzung muss trotzdem
+        # ab Tag 1 laufen - Transfers, Bonus und Startbudget kommen aus der API.
+        if managers:
             rules = league.get("rules") or {}
             hist_l_text = get_repo_text(data_repo, data_token, "data/history_league.csv")
             hist_l_rows = list(csv.DictReader(io.StringIO(hist_l_text))) if hist_l_text.strip() else []
@@ -2751,18 +2927,38 @@ def main():
             budget_transfer_rows = budget_transfer_rows + [
                 t for t in transfers_full
                 if t.get("kind") == "auto_verkauf_mvp" and t.get("event_id") not in known_ev]
-            league["manager_budgets"] = build_manager_budgets_v2(
-                managers, league.get("overview"), league.get("_manager_transfers") or [],
-                budget_transfer_rows, hist_l_rows, hist_p_rows_for_budget,
-                league.get("_lineups") or [], league.get("schedule"),
-                datetime.now(timezone.utc),
-                rules.get("max_squad_size"), rules.get("max_players_per_club"),
-                own_name=ident.get("manager_name"),
-                own_budget=(league.get("me") or {}).get("b"),
-            )
+            now_utc = datetime.now(timezone.utc)
+            own_name = ident.get("manager_name")
+            own_budget = (league.get("me") or {}).get("b")
+
+            def budgets(epoch, only_me=False):
+                return build_manager_budgets_v2(
+                    [m for m in managers if not only_me or m.get("name") == own_name],
+                    league.get("overview"), league.get("_manager_transfers") or [],
+                    budget_transfer_rows, hist_l_rows, hist_p_rows_for_budget,
+                    league.get("_lineups") or [], league.get("schedule"), now_utc,
+                    rules.get("max_squad_size"), rules.get("max_players_per_club"),
+                    own_name=own_name, own_budget=own_budget, epoch=epoch,
+                    kickoffs=kickoffs)
+
+            def kai_abweichung(start, nach):
+                rows_ = budgets({"start": start.isoformat(), "nach_spieltag": nach},
+                                only_me=True)
+                return rows_[0].get("abweichung") if rows_ else None
+
+            kai_zeiten = [_ts(t.get("at")) for t in (league.get("_manager_transfers") or [])
+                          if t.get("manager") == own_name]
+            epoch = detect_epoch(data_repo, data_token, league.get("overview"),
+                                 league.get("ranking"), hist_l_rows, kickoffs, now_utc,
+                                 kai_zeiten=kai_zeiten, kai_abweichung=kai_abweichung)
+            league["manager_budgets"] = budgets(epoch)
+            league["budget_epoche"] = epoch
             league["manager_budgets_note"] = (
-                "budget_est = Startbudget (overview.b) + Verkaeufe - Kaeufe dieser "
-                "Saison (/managers/{uid}/transfer ab overview.dt, vollstaendig) + "
+                "Alles gilt ab Beginn der laufenden Epoche (budget_epoche.start: "
+                "Saisonstart oder letzter Liga-Reset zur Saisonhaelfte; Spieltage "
+                "bis budget_epoche.nach_spieltag zaehlen nicht mehr). "
+                "budget_est = Startbudget (overview.b) + Verkaeufe - Kaeufe seit "
+                "Epochenbeginn (/managers/{uid}/transfer, vollstaendig) + "
                 "MVP-Auto-Verkaeufe (Feed Typ 32, aeltere Spieltage aus "
                 "history_players rekonstruiert) + Login-Bonus 100 Tsd je Tag seit "
                 "Saisonstart + Spieltagspunkte x 1.000 EUR je abgerechnetem "
@@ -2772,7 +2968,9 @@ def main():
                 "erfolge_detail. Nicht enthalten: Teamwert- und Haendchen-Erfolge "
                 "(meist schon frueher geholt), Kleinkram. Login-Bonus ist fuer "
                 "Mitspieler angenommen (taeglich eingeloggt). Fuer Kai stehen "
-                "budget_echt und abweichung daneben, als laufende Kontrolle."
+                "budget_echt und abweichung daneben, als laufende Kontrolle. Liegt "
+                "Kais abweichung ueber 3 Mio, steht budget_est_confidence bei allen "
+                "auf 'unsicher'."
             )
             league["bid_profiles"] = build_bid_profiles(
                 [m["name"] for m in managers if m.get("name")],
@@ -2793,8 +2991,8 @@ def main():
                 "pro Manager angepasst."
             )
         else:
-            print("  manager_budgets/bid_profiles uebersprungen: my_identity "
-                  "oder history_players.csv (fuer Trackingbeginn) fehlt.")
+            print("  manager_budgets/bid_profiles uebersprungen: keine Manager "
+                  "(my_identity und rivals leer).")
         league["full_fields_fetched_at"] = league.get("fetched_at")
     else:
         carry_full_league_fields(league, data_repo, data_token, gist_id, gist_token)

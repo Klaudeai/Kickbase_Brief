@@ -1651,9 +1651,13 @@ def main():
                    if num(p.get("p")) is not None
                    and str(p.get("i")) in squad_prev
                    and abs(num(p["p"]) - squad_prev[str(p.get("i"))]) > 0.001]
+        # Nur STEIGENDE Saisonpunkte zaehlen als neuer Spieltag. Beim
+        # Liga-Reset zur Saisonhaelfte fallen sie auf (fast) 0 - das ist kein
+        # neuer Spieltag und darf den letzten nicht mit 0 Punkten
+        # ueberschreiben.
         mgr_changed = any(
             num(u.get("sp")) is not None and u.get("n") in base_mgr
-            and abs(num(u["sp"]) - base_mgr[u["n"]]) > 0.001
+            and num(u["sp"]) - base_mgr[u["n"]] > 0.001
             for u in ranking
         )
         if not changed and not mgr_changed:
@@ -1897,6 +1901,9 @@ def main():
             md = num(u["mdp"])
         else:
             md = (sp - prev_mgr[u["n"]]) if (sp is not None and u.get("n") in prev_mgr) else ""
+            # Negative Differenz = Liga-Reset dazwischen, nicht berechenbar
+            if md != "" and md < 0:
+                md = ""
         new_l.append({
             "nr": nr,
             "archived_at": stamp,
