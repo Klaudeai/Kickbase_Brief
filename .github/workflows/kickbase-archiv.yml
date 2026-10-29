@@ -47,9 +47,9 @@ on:
       aktion:
         description: "Was soll passieren?"
         type: choice
-        default: "Luecken fuellen (Minuten, Startelf, Tore, Punkte)"
+        default: "Luecken fuellen (Minuten, Startelf, Tore, Rohpunkte)"
         options:
-          - "Luecken fuellen (Minuten, Startelf, Tore, Punkte)"
+          - "Luecken fuellen (Minuten, Startelf, Tore, Rohpunkte)"
           - "Vorschau Luecken fuellen (schreibt nichts)"
           - "Normaler Archivlauf"
 
@@ -65,7 +65,9 @@ jobs:
     # Der Volllauf fragt jetzt zusaetzlich rund 450 Spieler einzeln bei
     # Kickbase ab (mit Pause zwischen den Aufrufen), das dauert laenger als
     # der reine Kader-Lauf vorher. 10 Minuten reichten dafuer nicht mehr.
-    timeout-minutes: 30
+    # Seit 30.10. kommen die Rohpunkte dazu (eine Abfrage je Spieler und
+    # Spieltag, beim Lueckenfuellen bis zu 1800), daher 60.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
