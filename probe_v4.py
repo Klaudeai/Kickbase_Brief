@@ -63,38 +63,40 @@ def main():
         sys.exit("Liga nicht gefunden")
     me, riv, pid, tid, mid, day = "2810214", "2699567", "8329", "2", "12019", 7
 
-    feed = probe(f"/leagues/{lid}/activitiesFeed?start=0&max=5", 2500)
-    act = ((feed or {}).get("af") or (feed or {}).get("it") or [{}])[0].get("i")
+    import collections
+    print("\n=========== AKTIVITAETSFEED KOMPLETT ===========")
+    items, start = [], 0
+    while start < 3000:
+        r = session.get(f"{BASE}/leagues/{lid}/activitiesFeed?start={start}&max=100", timeout=15)
+        af = (r.json() or {}).get("af") or [] if r.status_code == 200 else []
+        if not af:
+            break
+        items += af
+        start += len(af)
+    print("Eintraege:", len(items), "aeltester:", items[-1]["dt"] if items else None)
+    print("Typen:", collections.Counter(x.get("t") for x in items))
+    seen = collections.Counter()
+    for x in items:
+        t = x.get("t")
+        if t in (15, 3, 22):
+            seen[t] += 1
+            if seen[t] > 2:
+                continue
+        print(x.get("dt"), "t", t, json.dumps(x.get("data"), ensure_ascii=False)[:260])
 
-    paths = [
-        "/user/me", "/user/settings", "/leagues", "/leagues/selection",
-        f"/leagues/{lid}/me", f"/leagues/{lid}/me/budget", f"/leagues/{lid}/settings",
-        f"/leagues/{lid}/settings/managers", f"/leagues/{lid}/overview?includeManagersAndBattles=true",
-        f"/leagues/{lid}/ranking?dayNumber=1", f"/leagues/{lid}/squad", f"/leagues/{lid}/market",
-        f"/leagues/{lid}/scoutedplayers", f"/leagues/{lid}/lineup", f"/leagues/{lid}/lineup/overview",
-        f"/leagues/{lid}/lineup/teams", f"/leagues/{lid}/teamcenter/myeleven",
-        f"/leagues/{lid}/managers/{riv}/squad", f"/leagues/{lid}/managers/{riv}/dashboard",
-        f"/leagues/{lid}/managers/{riv}/performance", f"/leagues/{lid}/managers/{riv}/transfer?start=0",
-        f"/leagues/{lid}/users/{riv}/teamcenter?dayNumber={day}",
-        f"/leagues/{lid}/players/{pid}", f"/leagues/{lid}/players/{pid}/performance",
-        f"/leagues/{lid}/players/{pid}/marketValue/92", f"/leagues/{lid}/players/{pid}/marketValue/365",
-        f"/leagues/{lid}/players/{pid}/transferHistory?start=0", f"/leagues/{lid}/players/{pid}/transfers",
-        f"/leagues/{lid}/teams/{tid}/teamprofile/",
-        f"/competitions/1/players/{pid}", f"/competitions/1/players/{pid}/performance",
-        f"/competitions/1/players/{pid}/marketValue/92",
-        f"/competitions/1/playercenter/{pid}?dayNumber=4&leagueId={lid}",
-        f"/competitions/1/players?position=1&sorting=1", f"/competitions/1/players/search?leagueId={lid}&query=a&start=0&max=50",
-        "/competitions/1/ranking", "/competitions/1/table", "/competitions/1/matchdays",
-        f"/competitions/1/teams/{tid}/teamcenter?dayNumber={day}", f"/competitions/1/teams/{tid}/teamprofile",
-        "/competitions", f"/matches/{mid}/details", "/base/overview", "/base/stage",
-        "/base/predictions/teams/1", "/base/news/1?start=0&max=3", "/base/news/permanent/1", "/config",
-    ]
-    for b in range(1, 6):
-        paths.append(f"/leagues/{lid}/battles/{b}/users")
-    if act:
-        paths += [f"/leagues/{lid}/activitiesFeed/{act}", f"/leagues/{lid}/activitiesFeed/{act}/comments?start=0&max=5"]
-    for p in paths:
-        probe(p)
+    print("\n=========== AUTO-VERKAEUFE IN DEN MANAGER-TRANSFERS? ===========")
+    for uid, pid in (("2003882", "8329"), ("2538807", "11675")):
+        out, st = [], 0
+        while st < 1000:
+            r = session.get(f"{BASE}/leagues/{lid}/managers/{uid}/transfer?start={st}", timeout=15)
+            it = (r.json() or {}).get("it") or [] if r.status_code == 200 else []
+            if not it:
+                break
+            out += it
+            st += len(it)
+        hits = [x for x in out if str(x.get("pi")) == pid]
+        print(uid, "Transfers gesamt", len(out), "zu", pid, ":", json.dumps(hits, ensure_ascii=False)[:800])
+    probe(f"/leagues/{lid}/players/8329/transferHistory?start=0", 2500)
 
 
 if __name__ == "__main__":
