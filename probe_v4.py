@@ -63,40 +63,46 @@ def main():
         sys.exit("Liga nicht gefunden")
     me, riv, pid, tid, mid, day = "2810214", "2699567", "8329", "2", "12019", 7
 
-    import collections
-    print("\n=========== AKTIVITAETSFEED KOMPLETT ===========")
-    items, start = [], 0
-    while start < 3000:
-        r = session.get(f"{BASE}/leagues/{lid}/activitiesFeed?start={start}&max=100", timeout=15)
-        af = (r.json() or {}).get("af") or [] if r.status_code == 200 else []
-        if not af:
+    from datetime import datetime, timezone
+    ts = lambda x: datetime.fromisoformat(x.replace("Z", "+00:00")).timestamp()
+    ov = session.get(f"{BASE}/leagues/{lid}/overview", timeout=15).json()
+    t0 = ts(ov["dt"])
+    print("Saisonstart", ov["dt"], "Startbudget Liga b =", ov.get("b"))
+    print("\n=========== STARTBUDGET KAI ===========")
+    out, st = [], 0
+    while st < 2000:
+        it = session.get(f"{BASE}/leagues/{lid}/managers/{me}/transfer?start={st}", timeout=15).json().get("it") or []
+        if not it:
             break
-        items += af
-        start += len(af)
-    print("Eintraege:", len(items), "aeltester:", items[-1]["dt"] if items else None)
-    print("Typen:", collections.Counter(x.get("t") for x in items))
-    seen = collections.Counter()
-    for x in items:
-        t = x.get("t")
-        if t in (15, 3, 22):
-            seen[t] += 1
-            if seen[t] > 2:
-                continue
-        print(x.get("dt"), "t", t, json.dumps(x.get("data"), ensure_ascii=False)[:260])
-
-    print("\n=========== AUTO-VERKAEUFE IN DEN MANAGER-TRANSFERS? ===========")
-    for uid, pid in (("2003882", "8329"), ("2538807", "11675")):
-        out, st = [], 0
-        while st < 1000:
-            r = session.get(f"{BASE}/leagues/{lid}/managers/{uid}/transfer?start={st}", timeout=15)
-            it = (r.json() or {}).get("it") or [] if r.status_code == 200 else []
-            if not it:
-                break
-            out += it
-            st += len(it)
-        hits = [x for x in out if str(x.get("pi")) == pid]
-        print(uid, "Transfers gesamt", len(out), "zu", pid, ":", json.dumps(hits, ensure_ascii=False)[:800])
-    probe(f"/leagues/{lid}/players/8329/transferHistory?start=0", 2500)
+        out += it
+        st += len(it)
+        if ts(it[-1]["dt"]) < t0:
+            break
+    season = sorted([x for x in out if ts(x["dt"]) >= t0], key=lambda x: x["dt"])
+    print("Saison-Transfers:", len(season), "erster:", season[0]["dt"] if season else None)
+    early = [x for x in season if x["dt"] < "2026-08-13T12:39:11Z"]
+    for x in early:
+        print("   ", x["dt"], "Kauf" if x["tty"] == 1 else "Verkauf", x["pn"], x["trp"])
+    net = sum(x["trp"] for x in early if x["tty"] == 2) - sum(x["trp"] for x in early if x["tty"] == 1)
+    print("Netto bis 13.08. 12:39:", net, "-> Konto 42.658.758 minus Netto =", 42658758 - net)
+    first = {}
+    for x in season:
+        first.setdefault(x["pi"], x)
+    sq = session.get(f"{BASE}/leagues/{lid}/managers/{me}/squad", timeout=15).json().get("it") or []
+    start_ids = [pi for pi, x in first.items() if x["tty"] == 2] + [str(p.get("pi")) for p in sq if str(p.get("pi")) not in first]
+    tot = 0
+    day0 = int(t0 // 86400)
+    for pi in start_ids:
+        mv = session.get(f"{BASE}/leagues/{lid}/players/{pi}/marketValue/365", timeout=15).json().get("it") or []
+        v = None
+        for e in mv:
+            if e["dt"] <= day0:
+                v = e["mv"]
+        print("    Startspieler", pi, (first.get(pi) or {}).get("pn"), "MW am Start", v)
+        tot += v or 0
+    print("Startkader:", len(start_ids), "Spieler, MW", tot, "-> 150 Mio minus MW =", 150e6 - tot)
+    for x in session.get(f"{BASE}/leagues/{lid}/players/{start_ids[0]}/transferHistory?start=0", timeout=15).json().get("it", [])[-4:]:
+        print("    Historie", x)
 
 
 if __name__ == "__main__":
