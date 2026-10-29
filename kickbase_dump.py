@@ -1717,21 +1717,23 @@ def rotate_season_archives(repo, token, kickoffs):
 # --------------------------------------------------------------------------
 # Liga-Epoche: ab wann zaehlt das Geld?
 # --------------------------------------------------------------------------
-# Die Liga "Saunaclub" wird zur Saisonhaelfte zurueckgesetzt (Kai, 29.10.;
-# overview zeigt isr=true, rsn=1). Danach starten alle wieder mit dem
-# Startbudget, alles Geld davor zaehlt nicht mehr. Die Schaetzung rechnet
-# deshalb ab dem Beginn der laufenden EPOCHE, nicht ab Saisonstart.
+# Die Liga "Saunaclub" hat zur Saisonhaelfte einen SOFT-Reset (Kai, 29.10.;
+# overview zeigt isr=true, rsn=1): die Kader werden neu gemischt, Punkte und
+# fast alles andere bleiben. Ob dabei Geld verrechnet wird, ist nicht
+# bekannt. Deshalb gilt: das Geld laeuft ueber jeden erkannten Reset hinweg
+# WEITER, ausser Kais echter Kontostand belegt eindeutig einen Neustart.
 #
-# Ein Reset gilt als erkannt, sobald EINES davon eintritt:
-#   1. overview.dt (Ligastart laut Kickbase) springt nach vorn -> exakt
+# Ein Reset-Ereignis gilt als erkannt, sobald EINES davon eintritt:
+#   1. overview.dt (Ligastart laut Kickbase) springt nach vorn
 #   2. overview.rsn (vermutlich Rundenzaehler) aendert sich
 #   3. die Saisonpunkte der meisten Manager fallen gegenueber dem Archiv
-# Bei 2./3. ist der genaue Zeitpunkt unbekannt. Er liegt zwischen der
-# letzten Abrechnung vor dem Reset und jetzt; gewaehlt wird der Zeitpunkt in
-# diesem Fenster, bei dem Kais geschaetzter Kontostand am besten zu seinem
-# echten passt (Kandidaten: Fensterbeginn und jede seiner Transaktionen).
-# Die Epoche wird in data/_epoche.json festgehalten, damit spaetere Laeufe
-# nicht neu raten.
+# Dann werden zwei Rechnungen fuer Kai verglichen: "alles laeuft weiter"
+# und "Neustart ab Reset" (Zeitpunkt bei 2./3. im Fenster zwischen letzter
+# Abrechnung und jetzt an Kais Kontostand geeicht). Nur wenn der Neustart
+# Kais Kontostand um mehr als 1 Mio besser trifft, beginnt eine neue
+# Epoche. Ohne Kais Kontostand bleibt es beim Weiterlaufen.
+# Epochen und Ereignisse stehen in data/_epoche.json, damit spaetere Laeufe
+# nicht neu entscheiden.
 EPOCH_MARKER = "data/_epoche.json"
 
 
@@ -1753,41 +1755,43 @@ def _days_paid_before(kickoffs, t):
 def detect_epoch(repo, token, overview, ranking_users, hist_league, kickoffs,
                  now, kai_zeiten=(), kai_abweichung=None):
     """Liefert die laufende Epoche {"start", "nach_spieltag", ...} und haelt
-    sie in data/_epoche.json fest. Nur bei unscharfem Zeitpunkt gebraucht:
-    kai_zeiten = Zeitpunkte von Kais Transaktionen, kai_abweichung(start,
-    nach_spieltag) = geschaetzter minus echter Kontostand (oder None)."""
+    sie in data/_epoche.json fest. kai_zeiten = Zeitpunkte von Kais
+    Transaktionen, kai_abweichung(start, nach_spieltag) = geschaetzter minus
+    echter Kontostand (oder None) - damit wird entschieden, ob ein Reset das
+    Geld wirklich neu startet."""
     ov = overview or {}
     dt = ov.get("dt")
     rsn = ov.get("rsn")
-    marker = (get_repo_file(repo, token, EPOCH_MARKER) if repo and token else None) or {}
-    epochs = list(marker.get("epochen") or [])
+    alt_marker = (get_repo_file(repo, token, EPOCH_MARKER) if repo and token else None) or {}
+    epochs = [dict(x) for x in (alt_marker.get("epochen") or [])]
+    ereignisse = list(alt_marker.get("ereignisse") or [])
     if not epochs and not dt:
         return None
     if not epochs:
-        epochs = [{"start": dt, "nach_spieltag": 0, "rsn": rsn,
+        epochs = [{"start": dt, "nach_spieltag": 0, "rsn": rsn, "dt": dt,
                    "quelle": "overview.dt (Saisonstart)"}]
     cur = epochs[-1]
+    zuletzt_dt = cur.get("dt") or cur.get("start")
 
+    last_nr = max((int(r["nr"]) for r in hist_league
+                   if str(r.get("nr", "")).isdigit()), default=None)
     grund = None
-    if dt and _ts(dt) and _ts(cur.get("start")) and _ts(dt) > _ts(cur["start"]) \
-            + timedelta(hours=1):
+    if dt and _ts(dt) and _ts(zuletzt_dt) and _ts(dt) > _ts(zuletzt_dt) + timedelta(hours=1):
         grund = "overview.dt"
     elif rsn is not None and cur.get("rsn") is not None and rsn != cur.get("rsn"):
         grund = "overview.rsn"
-    else:
-        last_nr = max((int(r["nr"]) for r in hist_league
-                       if str(r.get("nr", "")).isdigit()), default=None)
-        if last_nr is not None and last_nr > cur.get("nach_spieltag", 0):
-            prev_sp = {r.get("manager"): _f(r.get("season_points"))
-                       for r in hist_league if str(r.get("nr")) == str(last_nr)}
-            vergleich = [(prev_sp.get(u.get("n")), _f(u.get("sp")))
-                         for u in (ranking_users or [])
-                         if prev_sp.get(u.get("n")) is not None and _f(u.get("sp")) is not None]
-            gefallen = sum(1 for a, b in vergleich if b < a - 50)
-            if vergleich and gefallen * 2 > len(vergleich):
-                grund = f"Saisonpunkte gefallen ({gefallen}/{len(vergleich)} Manager)"
+    elif last_nr is not None and last_nr != cur.get("punkte_geprueft_nr"):
+        prev_sp = {r.get("manager"): _f(r.get("season_points"))
+                   for r in hist_league if str(r.get("nr")) == str(last_nr)}
+        vergleich = [(prev_sp.get(u.get("n")), _f(u.get("sp")))
+                     for u in (ranking_users or [])
+                     if prev_sp.get(u.get("n")) is not None and _f(u.get("sp")) is not None]
+        gefallen = sum(1 for a, b in vergleich if b < a - 50)
+        if vergleich and gefallen * 2 > len(vergleich):
+            grund = f"Saisonpunkte gefallen ({gefallen}/{len(vergleich)} Manager)"
 
     if grund:
+        # Variante "Neustart": Zeitpunkt und erster zaehlender Spieltag
         if grund == "overview.dt":
             start = _ts(dt)
             nach = _days_paid_before(kickoffs, start)
@@ -1808,25 +1812,44 @@ def detect_epoch(repo, token, overview, ranking_users, hist_league, kickoffs,
                 tag += timedelta(days=1)
             kandidaten |= {z - timedelta(seconds=1) for z in kai_zeiten if z and lo < z <= now}
             start, quelle = lo, f"{grund}, Zeitpunkt = Abrechnung Spieltag {nach}"
-            if kai_abweichung and len(kandidaten) > 1:
+            if kai_abweichung:
                 bewertet = [(abs(a), k) for k in sorted(kandidaten)
                             if (a := kai_abweichung(k, nach)) is not None]
                 if bewertet:
                     best = min(a for a, _ in bewertet)
                     start = min(k for a, k in bewertet if a <= best + 150_000)
-                    quelle = (f"{grund}, Zeitpunkt an Kais Kontostand geeicht "
-                              f"(Rest {round(best):,} EUR)")
-        neu = {"start": start.isoformat(), "nach_spieltag": nach, "rsn": rsn,
-               "quelle": quelle, "erkannt_am": now.isoformat()}
-        epochs.append(neu)
-        print(f"\n=== LIGA-RESET ERKANNT ({quelle}): Geld zaehlt ab {neu['start']}, "
-              f"Spieltage bis {nach} nicht mehr ===")
-        cur = neu
-    elif cur.get("rsn") is None and rsn is not None:
-        cur["rsn"] = rsn
+                    quelle = f"{grund}, Zeitpunkt an Kais Kontostand geeicht"
+        # Weiterlaufen oder Neustart? Kais echter Kontostand entscheidet.
+        weiter = kai_abweichung(_ts(cur["start"]), int(cur.get("nach_spieltag") or 0)) \
+            if kai_abweichung else None
+        neu_abw = kai_abweichung(start, nach) if kai_abweichung else None
+        neustart = (weiter is not None and neu_abw is not None
+                    and abs(neu_abw) + 1_000_000 < abs(weiter))
+        ereignis = {"erkannt_am": now.isoformat(), "grund": grund, "rsn": rsn, "dt": dt,
+                    "abweichung_weiterlaufen": None if weiter is None else round(weiter),
+                    "abweichung_neustart": None if neu_abw is None else round(neu_abw),
+                    "entscheidung": "Neustart" if neustart else "Geld laeuft weiter"}
+        ereignisse.append(ereignis)
+        if neustart:
+            cur = {"start": start.isoformat(), "nach_spieltag": nach, "rsn": rsn, "dt": dt,
+                   "quelle": quelle, "erkannt_am": now.isoformat()}
+            epochs.append(cur)
+            print(f"\n=== LIGA-RESET MIT GELD-NEUSTART ({quelle}): Geld zaehlt ab "
+                  f"{cur['start']}, Spieltage bis {nach} nicht mehr ===")
+        else:
+            print(f"\n=== LIGA-RESET erkannt ({grund}), Soft-Reset: Geld laeuft weiter "
+                  f"(Kai: weiter {ereignis['abweichung_weiterlaufen']}, "
+                  f"Neustart {ereignis['abweichung_neustart']}) ===")
+    # Gesehene Werte festhalten, damit dasselbe Ereignis nicht jeden Lauf
+    # erneut ausloest.
+    cur["rsn"] = rsn if rsn is not None else cur.get("rsn")
+    if dt and (not cur.get("dt") or str(dt) > str(cur.get("dt"))):
+        cur["dt"] = dt
+    if grund and grund.startswith("Saisonpunkte"):
+        cur["punkte_geprueft_nr"] = last_nr
 
-    marker = {"epochen": epochs}
-    if repo and token and marker != (get_repo_file(repo, token, EPOCH_MARKER) or {}):
+    marker = {"epochen": epochs, "ereignisse": ereignisse}
+    if repo and token and marker != alt_marker:
         put_file(repo, token, EPOCH_MARKER, json.dumps(marker, indent=1))
     return cur
 
