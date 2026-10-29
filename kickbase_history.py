@@ -542,7 +542,7 @@ RAW_EXCLUDE_PREFIXES = (
     "Mistake before Goal", "Penalty conceded",
 )
 RAW_EXCLUDE_KE = (1, 3)        # Schluesselereignis Tor / Vorlage
-RAW_MAX_CALLS = 1800           # je Lauf, der Rest folgt im naechsten
+RAW_MAX_CALLS = 2500           # je Lauf (~13 Min), der Rest folgt im naechsten
 _RAW_DEBUG = {"done": False}
 
 
@@ -649,8 +649,8 @@ def fill_raw_points(session, lid, cpi, rows, max_calls=RAW_MAX_CALLS):
     gefuellten Zeilen zurueck."""
     todo = [r for r in rows
             if str(r.get("raw_points", "")) == ""
-            and (num(r.get("matchday_minutes")) or 0) > 0
-            and num(r.get("matchday_points")) is not None
+            and (_numf(r.get("matchday_minutes")) or 0) > 0
+            and _numf(r.get("matchday_points")) is not None
             and r.get("player_id") and _nr_of(r)]
     if not todo:
         return 0
@@ -679,7 +679,7 @@ def fill_raw_points(session, lid, cpi, rows, max_calls=RAW_MAX_CALLS):
         if events is None:
             ohne += 1
         else:
-            md = num(r["matchday_points"])
+            md = _numf(r["matchday_points"])
             if abs(sum(p for _, p, _ in events) - md) <= 2:
                 stimmt += 1
             results.append((r, int(round(raw_from_events(events, md)))))
@@ -1614,7 +1614,7 @@ def fill_gaps(repo, token, league, kb_email, kb_password, dry,
     cpi = str((league.get("overview") or {}).get("cpi") or "1")
     filled_raw = fill_raw_points(kb_session, lid, cpi, hist_p)
     rest_raw = sum(1 for r in hist_p if str(r.get("raw_points", "")) == ""
-                   and (num(r.get("matchday_minutes")) or 0) > 0)
+                   and (_numf(r.get("matchday_minutes")) or 0) > 0)
     print(f"FILL_GAPS: {filled_raw} Zeilen mit Rohpunkten gefuellt"
           + (f", {rest_raw} noch offen (naechster Lauf)" if rest_raw else ""))
     print(f"FILL_GAPS: {filled_min} Zeilen mit Einsatzminuten gefuellt/korrigiert, "

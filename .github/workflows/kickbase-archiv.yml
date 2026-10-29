@@ -66,7 +66,7 @@ jobs:
     # Kickbase ab (mit Pause zwischen den Aufrufen), das dauert laenger als
     # der reine Kader-Lauf vorher. 10 Minuten reichten dafuer nicht mehr.
     # Seit 30.10. kommen die Rohpunkte dazu (eine Abfrage je Spieler und
-    # Spieltag, beim Lueckenfuellen bis zu 1800), daher 60.
+    # Spieltag, beim Lueckenfuellen bis zu 2500), daher 60.
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
