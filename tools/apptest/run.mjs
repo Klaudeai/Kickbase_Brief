@@ -34,33 +34,31 @@ for (let i = 0; i < 120; i++) {
   if (i % 10 === 0) console.log('lade', JSON.stringify(st));
   await pg.waitForTimeout(3000);
 }
-await pg.evaluate(async () => { await loadRaw(S.squad.map(p => p.id)); });
-const out = await pg.evaluate(async () => {
-  const lid = S.league.id, start = LS.get('startBudget.' + lid, S.leagueBudget || 50e6), t0 = leagueStart(), now = Date.now();
-  const est = budgetEstimates();
-  const rows = S.ranking.map(u => {
-    const uid = String(u.i), it = (S.transfers[uid] || { items: [] }).items;
-    const sells = it.filter(x => x.tty === 2).reduce((a, x) => a + x.trp, 0), buys = it.filter(x => x.tty === 1).reduce((a, x) => a + x.trp, 0);
-    const r = est.rows.find(x => String(x.u.i) === uid);
-    const M = v => Math.round(v / 1e4) / 100;
-    return { n: u.n, transfers: it.length, erster: it.length ? it.map(x => x.dt).sort()[0] : null, start: M(start), verk: M(sells), kauf: M(buys),
-      login: M(Math.floor((now - t0) / 864e5) * LOGIN_BONUS), auszahl: M(payouts(u, now, t0)), tv: M(tvBonus(u, now)), autoVK: M(autoSaleIncome(u, now)),
-      hand: M(handBoni(uid, now)), tk: M(transferKing(uid, now)), roh: M(r.raw), fix: M(r.fix), est: M(r.est), worst: r.worst };
-  });
-  const me = S.ranking.find(u => String(u.i) === String(S.user.id));
-  const sq = S.squad.slice(0, 4).map(p => ({ n: p.short, mv: p.mv, d1: p.d1, d7: p.d7, hist: (S.mvHist[p.id] || []).length,
-    kl: mvAt(p, 'klassisch', updatesUntil(S.kickoff)), tr: mvAt(p, 'trend', updatesUntil(S.kickoff)), deltas: dailyDeltas(p).length }));
-  const et = await eventTypes();
-  const pid = S.squad[0].id, pf = await playerPerf(pid);
-  const rd = pf && pf.filter(x => x.min > 0).length ? await rawDay(pid, pf.filter(x => x.min > 0).slice(-1)[0].day) : null;
-  return { seasonStart: S.seasonStart && new Date(S.seasonStart).toISOString(), leagueBudget: S.leagueBudget, t0: t0 && new Date(t0).toISOString(),
-    ligaStartOverride: LS.get('ligaStart.' + lid, null), startOverride: LS.get('startBudget.' + lid, null), kickoff: S.kickoff && new Date(S.kickoff).toISOString(),
-    updatesUntil: updatesUntil(S.kickoff), mvMode: mvMode(), histLoaded: S.histLoaded, rows, meBudget: S.budget, meRaw: est.rows.find(x => x.me).raw,
-    autoSales: autoSales().map(a => [a.pn || a.pid, a.seller, Math.round(a.trp / 1e5) / 10, a.guess ? 'geschaetzt' : 'feed', new Date(a.t).toISOString().slice(0, 10)]),
-    tcDays: Object.keys(S.tc || {}), goalsPlayers: Object.keys(S.goals || {}).length, archDays: Object.keys(S.archRows || {}).length,
-    squadMv: sq, eventTypes: Object.keys(et || {}).length, perfSample: pf && pf.slice(-3), rawSample: rd, rawAvgSquad: S.squad.map(p => [p.short, p.ap, rawAvg(p.id) == null ? null : Math.round(rawAvg(p.id))]), trList: Object.fromEntries(S.ranking.filter(u => ['Jonnhji','schwungzent'].includes(u.n)).map(u => [u.n, S.transfers[u.i].items.map(x => [x.dt, x.tty, x.trp, x.pid, x.pn, x.oth])])), mvpHist: Object.fromEntries(Object.entries(S.mvpHist || {}).map(([k, v]) => [k, v.filter(x => x.t > S.seasonStart - 864e5).map(x => [new Date(x.t).toISOString().slice(0, 10), x.u, x.k])])), rivalD1: Object.values(S.mgrSquads || {})[0].slice(0, 3).map(p => [p.short, p.d1, p.d7]) };
+const sb = await pg.evaluate(async () => {
+  const lid = S.league.id, t0 = S.seasonStart, d0 = Math.floor(t0 / 864e5), res = {};
+  for (const u of S.ranking) {
+    const it = S.transfers[u.i].items.slice().sort((a, b) => Date.parse(a.dt) - Date.parse(b.dt));
+    const first = {}; it.forEach(x => { if (!(x.pid in first)) first[x.pid] = x; });
+    const ids = Object.keys(first).filter(pid => first[pid].tty === 2);
+    (S.mgrSquads[u.i] || []).forEach(p => { if (!(p.id in first)) ids.push(p.id); });
+    let a = 0, b = 0, c = 0, miss = 0;
+    for (const pid of ids) {
+      const d = await soft(api('/leagues/' + lid + '/players/' + pid + '/marketValue/365'));
+      const mv = ((d && d.it) || []).map(x => ({ t: num(x.dt), v: num(x.mv) })).sort((x, y) => x.t - y.t);
+      const at = day => { let v = null; mv.forEach(x => { if (x.t <= day) v = x.v; }); return v; };
+      const vb = at(d0 - 1), v0 = at(d0), v1 = at(d0 + 1);
+      if (vb == null) miss++;
+      a += vb || 0; b += v0 || 0; c += v1 || 0;
+      await sleep(30);
+    }
+    const r = budgetEstimates().rows.find(x => String(x.u.i) === String(u.i));
+    res[u.n] = { start: ids.length, fehlend: miss, mwVortag: Math.round(a / 1e5) / 10, mwTag0: Math.round(b / 1e5) / 10, mwTag1: Math.round(c / 1e5) / 10,
+      start150Vortag: Math.round((150e6 - a) / 1e5) / 10, start150Tag0: Math.round((150e6 - b) / 1e5) / 10, worst: r.worst && Math.round(r.worst.v / 1e5) / 10, worstTag: r.worst && r.worst.day };
+  }
+  return res;
 });
-fs.writeFileSync('out.json', JSON.stringify(out)); console.log('TRLIST ' + JSON.stringify(out.trList)); delete out.trList; console.log(JSON.stringify(out));
+console.log('STARTBUDGET ' + JSON.stringify(sb, null, 1));
+await b.close(); srv.close(); process.exit(0);
 console.log('Fehlgeschlagene Kickbase-Aufrufe', JSON.stringify(failed));
 console.log('Fehler', JSON.stringify(errs.slice(0, 30), null, 1));
 await b.close(); srv.close();
