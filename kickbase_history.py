@@ -190,6 +190,10 @@ PLAYER_FIELDS = [
     # Endpunkt (1 = Tor, 3 = Vorlage, Pruefabruf vom 29.10.), ohne
     # zusaetzliche Abfrage. Trennt Torglueck von stabiler Grundleistung.
     "goals", "assists",
+    # Seit 30.10.: Rohpunkte = Spieltagspunkte ohne Tor-, Vorlagen- und
+    # Ergebnis-Ereignisse (siehe RAW_EXCLUDE_PREFIXES), nur fuer gespielte
+    # Spieltage. Die eigene Leistung ohne Glueck und Mannschaftsergebnis.
+    "raw_points",
 ]
 LEAGUE_FIELDS = [
     "nr", "archived_at", "rank", "manager", "season_points",
@@ -518,6 +522,178 @@ def kb_fetch_pool_points(session, lid, player_ids):
             print(f"  Pool-Punkte: {idx}/{total} geholt, {len(failed)} fehlgeschlagen")
         time.sleep(POOL_CALL_DELAY)
     return points, failed
+
+
+# --------------------------------------------------------------------------
+# Rohpunkte
+# --------------------------------------------------------------------------
+# Rohpunkte = Spieltagspunkte minus alle Ereignisse, die nach Glueck oder
+# Mannschaftsergebnis aussehen (Kai, 29.10., gleiche Rechnung wie Kickdash).
+# Quelle: /competitions/{cpi}/playercenter/{pid}?dayNumber=N&leagueId=L,
+# die Einzelereignisse eines Spielers in einem Spiel mit ihren Punkten.
+# Die Namen der Ereignistypen kommen aus /live/eventtypes; die IDs wechseln
+# je Saison, deshalb wird ueber den NAMEN zugeordnet, nie ueber die ID.
+# Drin bleiben Paesse, Zweikaempfe, Schuesse, Paraden, Karten, Startelf-
+# und Minutenbonus.
+RAW_EXCLUDE_PREFIXES = (
+    "Goal", "Assist", "Secondary Assist", "Rebound Assist", "Deflected Assist",
+    "Woodwork Assist", "Intentional Assist", "Own goal", "Penalty scored",
+    "Game Won", "Game Lost", "Team Goal", "Goal conceded", "Clean Sheet",
+    "Mistake before Goal", "Penalty conceded",
+)
+RAW_EXCLUDE_KE = (1, 3)        # Schluesselereignis Tor / Vorlage
+RAW_MAX_CALLS = 1800           # je Lauf, der Rest folgt im naechsten
+_RAW_DEBUG = {"done": False}
+
+
+def _dict_lists(obj, depth=0):
+    """Alle Listen von dicts irgendwo in einer Antwort."""
+    if depth > 7:
+        return
+    if isinstance(obj, list):
+        ds = [e for e in obj if isinstance(e, dict)]
+        if ds:
+            yield ds
+        for e in obj:
+            yield from _dict_lists(e, depth + 1)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _dict_lists(v, depth + 1)
+
+
+def _as_id(v):
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int) or (isinstance(v, str) and v.isdigit()):
+        return str(v)
+    return None
+
+
+def kb_event_types(session):
+    """{Typ-ID (Text): Name} aus /live/eventtypes. Der Aufbau der Antwort
+    ist nicht dokumentiert: gesucht wird die laengste Liste, deren Eintraege
+    eine ID und einen Namen tragen."""
+    try:
+        r = session.get(f"{KB_BASE}/live/eventtypes", timeout=KB_TIMEOUT)
+        payload = r.json() if r.status_code == 200 else None
+    except Exception:
+        payload = None
+    if not payload:
+        print("  Rohpunkte: /live/eventtypes nicht lesbar.")
+        return {}
+    best = {}
+    for ds in _dict_lists(payload):
+        for id_key in ("i", "id", "eti", "ty", "t"):
+            for name_key in ("ti", "n", "name", "tn", "d"):
+                m = {_as_id(e.get(id_key)): e.get(name_key) for e in ds
+                     if _as_id(e.get(id_key)) and isinstance(e.get(name_key), str)}
+                if len(m) > len(best):
+                    best = m
+    print(f"  Rohpunkte: {len(best)} Ereignistypen, z. B. "
+          + ", ".join(f"{k}={v}" for k, v in list(best.items())[:8]))
+    if not best:
+        print(f"  Rohpunkte: eventtypes-Antwort: {json.dumps(payload)[:1500]}")
+    return best
+
+
+def parse_playercenter(payload, type_names):
+    """Ereignisse [(name, punkte, ke)] aus einer playercenter-Antwort. Die
+    Ereignisliste ist die Liste, deren Eintraege am haeufigsten eine
+    bekannte Typ-ID tragen; Punkte stehen bevorzugt in "p"."""
+    # Auch Minuten oder laufende Nummern sehen wie Typ-IDs aus. Deshalb
+    # zuerst nach Abdeckung (mind. 80 %), dann nach typischem Schluesselnamen,
+    # Minuten-/Nummernfelder nie.
+    bevorzugt = ("eti", "et", "ty", "t", "e", "ti", "i")
+    nie = {"mt", "m", "min", "mi", "ei", "id", "p", "pt", "ke", "k"}
+    kandidaten = []
+    for ds in _dict_lists(payload):
+        for k in {k for e in ds for k in e} - nie:
+            hits = sum(1 for e in ds if _as_id(e.get(k)) in type_names)
+            if hits and hits >= 0.8 * len(ds):
+                rang = bevorzugt.index(k) if k in bevorzugt else len(bevorzugt)
+                kandidaten.append((-len(ds), rang, k, ds))
+    if not kandidaten:
+        return None
+    _, _, best_key, best = min(kandidaten, key=lambda x: (x[0], x[1]))
+    if not _RAW_DEBUG.get("key"):
+        _RAW_DEBUG["key"] = best_key
+        print(f"  Rohpunkte: Ereignisliste mit {len(best)} Eintraegen, Typ-Feld "
+              f"'{best_key}', Felder {sorted({k for e in best for k in e})}")
+    pkeys = [k for k in ("p", "pt", "pts", "points", "po")
+             if any(isinstance(e.get(k), (int, float)) and not isinstance(e.get(k), bool)
+                    for e in best)]
+    if not pkeys:
+        return None
+    pk = pkeys[0]
+    out = []
+    for e in best:
+        name = type_names.get(_as_id(e.get(best_key)) or "", "")
+        pts = e.get(pk)
+        if isinstance(pts, (int, float)) and not isinstance(pts, bool):
+            out.append((name, pts, e.get("ke")))
+    return out
+
+
+def raw_from_events(events, matchday_points):
+    excl = sum(p for name, p, ke in events
+               if name.startswith(RAW_EXCLUDE_PREFIXES) or ke in RAW_EXCLUDE_KE)
+    return matchday_points - excl
+
+
+def fill_raw_points(session, lid, cpi, rows, max_calls=RAW_MAX_CALLS):
+    """Traegt raw_points in Zeilen mit Einsatzminuten nach, in denen sie
+    fehlen. Eine Abfrage je Spieler und Spieltag. Kontrolle beim Einlesen:
+    alle Ereignisse zusammen sollten die Spieltagspunkte ergeben. Klappt das
+    bei weniger als der Haelfte, ist die Antwort falsch verstanden - dann
+    wird nichts geschrieben und der Aufbau ausgegeben. Gibt die Zahl der
+    gefuellten Zeilen zurueck."""
+    todo = [r for r in rows
+            if str(r.get("raw_points", "")) == ""
+            and (num(r.get("matchday_minutes")) or 0) > 0
+            and num(r.get("matchday_points")) is not None
+            and r.get("player_id") and _nr_of(r)]
+    if not todo:
+        return 0
+    types = kb_event_types(session)
+    if not types:
+        return 0
+    todo = todo[:max_calls]
+    results, stimmt, ohne = [], 0, 0
+    for idx, r in enumerate(todo, 1):
+        url = (f"{KB_BASE}/competitions/{cpi}/playercenter/{r['player_id']}"
+               f"?dayNumber={_nr_of(r)}&leagueId={lid}")
+        try:
+            resp = session.get(url, timeout=KB_TIMEOUT)
+            payload = resp.json() if resp.status_code == 200 else None
+        except Exception:
+            payload = None
+        if payload is not None and not _RAW_DEBUG["done"]:
+            _RAW_DEBUG["done"] = True
+            print(f"  Rohpunkte: Beispielantwort (Spieler {r['player_id']}, "
+                  f"Spieltag {_nr_of(r)}): {json.dumps(payload)[:2000]}")
+        events = parse_playercenter(payload, types) if payload is not None else None
+        if events and not _RAW_DEBUG.get("events"):
+            _RAW_DEBUG["events"] = True
+            print(f"  Rohpunkte: Ereignisse Spieler {r['player_id']} ST{_nr_of(r)} "
+                  f"({r.get('matchday_points')} Pkt): {events[:12]}")
+        if events is None:
+            ohne += 1
+        else:
+            md = num(r["matchday_points"])
+            if abs(sum(p for _, p, _ in events) - md) <= 2:
+                stimmt += 1
+            results.append((r, int(round(raw_from_events(events, md)))))
+        if idx % 100 == 0 or idx == len(todo):
+            print(f"  Rohpunkte: {idx}/{len(todo)} abgefragt, {len(results)} gelesen, "
+                  f"{stimmt} mit Summenkontrolle ok, {ohne} ohne Ereignisse")
+        time.sleep(POOL_CALL_DELAY)
+    if not results or stimmt * 2 < len(results):
+        print("  Rohpunkte NICHT geschrieben: Summenkontrolle bei "
+              f"{stimmt}/{len(results)} ok, Antwortaufbau falsch verstanden.")
+        return 0
+    for r, raw in results:
+        r["raw_points"] = raw
+    return len(results)
 
 
 # --------------------------------------------------------------------------
@@ -1435,6 +1611,12 @@ def fill_gaps(repo, token, league, kb_email, kb_password, dry,
                 r["matchday_points_per_mio"] = round(md / (mv / 1_000_000), 1)
             filled_pts += 1
 
+    cpi = str((league.get("overview") or {}).get("cpi") or "1")
+    filled_raw = fill_raw_points(kb_session, lid, cpi, hist_p)
+    rest_raw = sum(1 for r in hist_p if str(r.get("raw_points", "")) == ""
+                   and (num(r.get("matchday_minutes")) or 0) > 0)
+    print(f"FILL_GAPS: {filled_raw} Zeilen mit Rohpunkten gefuellt"
+          + (f", {rest_raw} noch offen (naechster Lauf)" if rest_raw else ""))
     print(f"FILL_GAPS: {filled_min} Zeilen mit Einsatzminuten gefuellt/korrigiert, "
           f"{filled_lineup} Zeilen mit Startelf/Einwechslung gefuellt, "
           f"{filled_pts} Zeilen mit fehlenden Spieltagspunkten gefuellt, "
@@ -1444,7 +1626,7 @@ def fill_gaps(repo, token, league, kb_email, kb_password, dry,
         if r.get("lineup_status"):
             counts[r["lineup_status"]] = counts.get(r["lineup_status"], 0) + 1
     print(f"  Verteilung lineup_status: {counts}")
-    if not (filled_min or filled_pts or filled_lineup or pending_changes):
+    if not (filled_min or filled_pts or filled_lineup or filled_raw or pending_changes):
         print("Nichts zu tun.")
         return
     if dry:
@@ -1690,6 +1872,7 @@ def main():
     squad_by_id = {str(p.get("i")): p for p in squad_players}
     pool_points = {}
     pool_failed = []
+    kb_session = None
 
     players_raw = gh_read(repo, token, "data/players.json")
     pool = []
@@ -1877,6 +2060,10 @@ def main():
             continue
         seen_ids.add(pid)
         new_p.append(build_row(pid, p, is_squad=False))
+    if kb_session and lid:
+        cpi = str((league.get("overview") or {}).get("cpi") or "1")
+        n_raw = fill_raw_points(kb_session, lid, cpi, new_p)
+        print(f"  Rohpunkte fuer {n_raw} Zeilen von Spieltag {nr}")
 
     if pool_failed:
         print(f"  {len(pool_failed)} Pool-Spieler ohne Saisonpunkte diese Woche "
