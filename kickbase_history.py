@@ -603,6 +603,16 @@ def parse_playercenter(payload, type_names):
     # Auch Minuten oder laufende Nummern sehen wie Typ-IDs aus. Deshalb
     # zuerst nach Abdeckung (mind. 80 %), dann nach typischem Schluesselnamen,
     # Minuten-/Nummernfelder nie.
+    # Bestaetigter Aufbau (Lauf vom 29.10., 1584/1584 Summen ok): "events"
+    # auf oberster Ebene, Typ in "eti", Punkte in "p", Schluessel in "ke".
+    # Direkt lesen, ohne Abdeckungsregel - bei Einwechselspielern mit
+    # wenigen Ereignissen fiel die Liste sonst durch (386 Einsaetze).
+    ev = payload.get("events") if isinstance(payload, dict) else None
+    if isinstance(ev, list) and all(isinstance(e, dict) for e in ev) \
+            and (not ev or any("eti" in e for e in ev)):
+        return [(type_names.get(_as_id(e.get("eti")) or "", ""), e["p"], e.get("ke"))
+                for e in ev
+                if isinstance(e.get("p"), (int, float)) and not isinstance(e.get("p"), bool)]
     bevorzugt = ("eti", "et", "ty", "t", "e", "ti", "i")
     nie = {"mt", "m", "min", "mi", "ei", "id", "p", "pt", "ke", "k"}
     kandidaten = []
