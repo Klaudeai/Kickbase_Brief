@@ -56,45 +56,22 @@ def main():
     if not lid:
         sys.exit("Liga nicht gefunden")
 
-    print("\n=========== 1) ERFOLGE ===========")
-    ach = get(f"/leagues/{lid}/user/achievements")
-    dump(ach, 6000)
-    types = sorted({a.get("t") for a in (ach or {}).get("it", []) if a.get("t") is not None})
-    for t in types:
-        d = get(f"/leagues/{lid}/user/achievements/{t}")
+    print("\n=========== 5) LEISTUNGSVERLAUF MIT TOREN? ===========")
+    for path in (f"/leagues/{lid}/players/8329/performance", f"/competitions/1/players/8329/performance"):
+        d = get(path)
         if d:
-            dump(d, 1500)
-
-    print("\n=========== 2) AUFSTELLUNGEN ===========")
-    rk = get(f"/leagues/{lid}/ranking") or {}
-    users = rk.get("us") or []
-    print("ranking keys:", list(rk.keys()), "| user keys:", list(users[0].keys()) if users else None)
-    for day in (1, 7):
-        for u in users:
-            d = get(f"/leagues/{lid}/users/{u['i']}/teamcenter?dayNumber={day}")
-            if d:
-                us = d.get("us") or []
-                me = next((x for x in us if str(x.get("i")) == str(u["i"])), us[0] if us else {})
-                print(f"ST{day} {u.get('n')}: mdp={me.get('mdp')} lp={me.get('lp')} keys={list(d.keys())}")
-
-    print("\n=========== 3) MANAGER-LEISTUNG ===========")
-    if users:
-        dump(get(f"/leagues/{lid}/managers/{users[0]['i']}/performance"), 3000)
-        dump(get(f"/leagues/{lid}/managers/{users[0]['i']}/dashboard"), 1500)
-
-    print("\n=========== 4) SPIELER-EREIGNISSE ===========")
-    # Olise (ST4, 663 Punkte) und Kane als Beispiele
-    for pid, day in (("8329", 4), ("7226", 7), ("2030", 2)):
-        d = get(f"/competitions/1/playercenter/{pid}?dayNumber={day}&leagueId={lid}")
-        if d:
-            print({k: v for k, v in d.items() if k != "events"})
-            for e in d.get("events") or []:
+            seasons = d.get("it") or []
+            cur = seasons[-1] if seasons else {}
+            print("Saison-Keys:", list(cur.keys()))
+            for e in (cur.get("ph") or [])[:5]:
                 print("   ", e)
-    et = get("/live/eventtypes")
-    if et:
-        print("eventtypes:", len(et.get("it", [])), "dds:", et.get("dds"))
-        for x in et.get("it", []):
-            print("   ", x.get("i"), x.get("ti"))
+    me = get(f"/leagues/{lid}/me") or {}
+    uid = None
+    rk = get(f"/leagues/{lid}/ranking") or {}
+    for u in rk.get("us") or []:
+        dd = get(f"/leagues/{lid}/managers/{u['i']}/dashboard")
+        if dd:
+            print(f"{u.get('n')}: t={dd.get('t')} prft={dd.get('prft')} mdw={dd.get('mdw')} nd={dd.get('nd')} keys={list(dd.keys())}")
 
 
 if __name__ == "__main__":
