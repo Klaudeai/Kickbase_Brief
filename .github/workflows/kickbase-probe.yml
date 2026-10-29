@@ -1,0 +1,25 @@
+name: Kickbase Pruefabruf v4 (nur lesend)
+
+# Laeuft nur bei Push auf den Arbeitsbranch und nur, wenn sich das
+# Pruefskript aendert. Schreibt nichts, Ausgabe nur im Log.
+on:
+  push:
+    branches: [claude/check-tab-expectations-results-aljmzq]
+    paths: [probe_v4.py, .github/workflows/kickbase-probe.yml]
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests
+      - name: Pruefabruf
+        env:
+          KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
+          KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
+          KICKBASE_LEAGUE_NAME: ${{ secrets.KICKBASE_LEAGUE_NAME }}
+        run: python probe_v4.py
