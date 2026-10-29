@@ -58,9 +58,9 @@ const out = await pg.evaluate(async () => {
     updatesUntil: updatesUntil(S.kickoff), mvMode: mvMode(), histLoaded: S.histLoaded, rows, meBudget: S.budget, meRaw: est.rows.find(x => x.me).raw,
     autoSales: autoSales().map(a => [a.pn || a.pid, a.seller, Math.round(a.trp / 1e5) / 10, a.guess ? 'geschaetzt' : 'feed', new Date(a.t).toISOString().slice(0, 10)]),
     tcDays: Object.keys(S.tc || {}), goalsPlayers: Object.keys(S.goals || {}).length, archDays: Object.keys(S.archRows || {}).length,
-    squadMv: sq, eventTypes: Object.keys(et || {}).length, perfSample: pf && pf.slice(-3), rawSample: rd, rawAvgSquad: S.squad.map(p => [p.short, p.ap, rawAvg(p.id) == null ? null : Math.round(rawAvg(p.id))]), mvpHist: Object.fromEntries(Object.entries(S.mvpHist || {}).map(([k, v]) => [k, v.filter(x => x.t > S.seasonStart - 864e5).map(x => [new Date(x.t).toISOString().slice(0, 10), x.u, x.k])])), rivalD1: Object.values(S.mgrSquads || {})[0].slice(0, 3).map(p => [p.short, p.d1, p.d7]) };
+    squadMv: sq, eventTypes: Object.keys(et || {}).length, perfSample: pf && pf.slice(-3), rawSample: rd, rawAvgSquad: S.squad.map(p => [p.short, p.ap, rawAvg(p.id) == null ? null : Math.round(rawAvg(p.id))]), trList: Object.fromEntries(S.ranking.filter(u => ['Jonnhji','schwungzent'].includes(u.n)).map(u => [u.n, S.transfers[u.i].items.map(x => [x.dt, x.tty, x.trp, x.pid, x.pn, x.oth])])), mvpHist: Object.fromEntries(Object.entries(S.mvpHist || {}).map(([k, v]) => [k, v.filter(x => x.t > S.seasonStart - 864e5).map(x => [new Date(x.t).toISOString().slice(0, 10), x.u, x.k])])), rivalD1: Object.values(S.mgrSquads || {})[0].slice(0, 3).map(p => [p.short, p.d1, p.d7]) };
 });
-console.log(JSON.stringify(out, null, 1));
+fs.writeFileSync('out.json', JSON.stringify(out)); console.log('TRLIST ' + JSON.stringify(out.trList)); delete out.trList; console.log(JSON.stringify(out));
 console.log('Fehlgeschlagene Kickbase-Aufrufe', JSON.stringify(failed));
 console.log('Fehler', JSON.stringify(errs.slice(0, 30), null, 1));
 await b.close(); srv.close();
