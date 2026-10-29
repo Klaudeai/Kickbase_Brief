@@ -22,7 +22,7 @@ session = requests.Session()
 
 def get(path):
     try:
-        r = session.get(f"{BASE}{path}", timeout=25)
+        r = session.get(f"{BASE}{path}", timeout=12)
     except Exception as e:
         print(f"--- {path}  EXCEPTION {e}")
         return None
@@ -60,7 +60,7 @@ def main():
     ach = get(f"/leagues/{lid}/user/achievements")
     dump(ach, 6000)
     types = sorted({a.get("t") for a in (ach or {}).get("it", []) if a.get("t") is not None})
-    for t in range(0, max(types + [60]) + 1):
+    for t in types:
         d = get(f"/leagues/{lid}/user/achievements/{t}")
         if d:
             dump(d, 1500)
