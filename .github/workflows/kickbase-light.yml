@@ -1,11 +1,21 @@
-name: Kickbase Schnellabruf (alle 30 Min)
+name: Kickbase Schnellabruf (alle 30 Min, nachts stuendlich)
 
 on:
   schedule:
     # Minute 3 und 33 statt */30. Zur vollen und halben Stunde draengen sich
     # auf GitHub die meisten Cron-Jobs; genau dort werden Laeufe verzoegert
     # oder ganz verworfen. Ungerade Minuten treffen ein ruhigeres Fenster.
-    - cron: "3,33 * * * *"
+    #
+    # Nachts nur stuendlich (Kai, 30.10.): GitHub rechnet jeden Lauf mit
+    # mindestens einer vollen Minute ab, 48 Laeufe am Tag fressen fast das
+    # ganze Freikontingent. Zeiten in UTC: tagsueber 6-23 Uhr halbstuendlich
+    # (im Winter 7-1 Uhr deutscher Zeit), 0-5 Uhr stuendlich (1-7 Uhr). Mit
+    # der Sommerzeit verschiebt sich das Fenster um eine Stunde, unkritisch.
+    # Der Hauptausloeser ist inzwischen cron-job.org (workflow_dispatch);
+    # dort muss dieselbe Nachtregel eingestellt sein, sonst bringt das hier
+    # kaum etwas. Der Waechter kennt die Nachtluecke ebenfalls.
+    - cron: "3,33 6-23 * * *"
+    - cron: "3 0-5 * * *"
   workflow_dispatch: {}
 
 # Eigene Gruppe, NICHT die gemeinsame. Eine geteilte Gruppe hat beim
