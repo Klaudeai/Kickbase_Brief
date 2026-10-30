@@ -9,17 +9,20 @@ on:
   workflow_dispatch:
 
 jobs:
-  health:
+  cors:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-      - name: API-Gesundheitscheck
-        env:
-          KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
-          KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
-          KICKBASE_LEAGUE_NAME: ${{ secrets.KICKBASE_LEAGUE_NAME }}
-        run: python3 -u tools/apptest/health.py
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Playwright
+        working-directory: tools/apptest
+        run: npm init -y >/dev/null && npm i playwright@1.56.1 >/dev/null && npx playwright install --with-deps chromium >/dev/null
+      - name: CORS-Pruefung
+        working-directory: tools/apptest
+        run: node cors.mjs
 
   apptest:
     runs-on: ubuntu-latest
