@@ -22,7 +22,6 @@ jobs:
         run: python3 -u tools/apptest/health.py
 
   apptest:
-    needs: health
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
