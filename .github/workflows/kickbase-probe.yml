@@ -6,9 +6,23 @@ on:
   push:
     branches: [claude/check-tab-expectations-results-aljmzq]
     paths: [probe_v4.py, tools/apptest/**, .github/workflows/kickbase-probe.yml]
+  workflow_dispatch:
 
 jobs:
+  health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: API-Gesundheitscheck
+        env:
+          KICKBASE_EMAIL: ${{ secrets.KICKBASE_EMAIL }}
+          KICKBASE_PASSWORD: ${{ secrets.KICKBASE_PASSWORD }}
+          KICKBASE_LEAGUE_NAME: ${{ secrets.KICKBASE_LEAGUE_NAME }}
+        run: python3 -u tools/apptest/health.py
+
   apptest:
+    needs: health
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
