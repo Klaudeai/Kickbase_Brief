@@ -46,8 +46,17 @@ jobs:
           AGE=$(( $(date +%s) - $(date -d "$TS" +%s) ))
           echo "Marktdaten sind $((AGE/60)) Minuten alt (${TS})"
           # Planmaessig sind sie hier hoechstens 15 Minuten alt. Ab 25 Minuten
-          # ist ein Schnellabruf ausgefallen.
-          if [ "$AGE" -gt 1500 ]; then
+          # ist ein Schnellabruf ausgefallen. Nachts (0-6 Uhr UTC) laeuft der
+          # Schnellabruf nur stuendlich, dort sind bis zu 60 Minuten normal:
+          # erst ab 75 Minuten nachholen, sonst fraesse der Waechter die
+          # Einsparung wieder auf. Bis 6:59 UTC, weil die Daten um 6:18 noch
+          # vom Lauf um 6:00 bzw. aus der Nacht stammen koennen.
+          LIMIT=1500
+          if [ "$(date -u +%H)" -lt 7 ]; then
+            LIMIT=4500
+          fi
+          echo "Erlaubtes Alter: $((LIMIT/60)) Minuten"
+          if [ "$AGE" -gt "$LIMIT" ]; then
             echo "stale=yes" >> "$GITHUB_OUTPUT"
           else
             echo "stale=no" >> "$GITHUB_OUTPUT"
