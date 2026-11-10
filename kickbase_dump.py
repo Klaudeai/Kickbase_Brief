@@ -2296,17 +2296,35 @@ def build_manager_budgets_v2(managers, overview, mgr_transfers, hist_transfers,
     recon_detail = {n: [] for n in names}
     for nr in sorted(uncovered):
         pid = mvp_of.get(nr)
-        when = archived_at.get(nr)
-        owner = owner_at.get((nr, pid))
+        # Zeitpunkt des Autoverkaufs = Abrechnung des Spieltags (Feed: montags
+        # ~17:20 UTC), ersatzweise der Archivzeitpunkt
+        when = _payout_of_day(kickoffs, nr) or archived_at.get(nr)
+        owner, wie = owner_at.get((nr, pid)), "Archiv"
+        if not owner:
+            # Aufgestellt heisst besessen
+            owner = next((m for (m, d), lp in lineup_of.items() if d == nr and pid in lp), None)
+            wie = "Aufstellung"
         if not owner and when:
-            last = [t for t in mgr_transfers if str(t.get("player_id")) == pid
-                    and _ts(t.get("at")) and _ts(t["at"]) < when]
-            last.sort(key=lambda t: t["at"])
-            if last and last[-1].get("kind") == "kauf":
-                owner = last[-1].get("manager")
+            recs = sorted((t for t in mgr_transfers if str(t.get("player_id")) == pid
+                           and _ts(t.get("at"))), key=lambda t: t["at"])
+            vorher = [t for t in recs if _ts(t["at"]) < when]
+            if vorher:
+                # Letzter Eintrag davor entscheidet: Kauf = Besitzer,
+                # Verkauf = lag auf dem Markt, dann gab es kein Geld
+                owner = vorher[-1].get("manager") if vorher[-1].get("kind") == "kauf" else None
+                wie = "Transferkette"
+            else:
+                # Kein Eintrag davor: Startkader-Spieler. Der Autoverkauf
+                # taucht in keiner Transferliste auf; wer ihn als Erster
+                # wieder kauft, ist meist der alte Besitzer (so bei nico/Olise
+                # am 11.10. nachweisbar). Nur eine Vermutung, so markiert.
+                nachher = [t for t in recs if t.get("kind") == "kauf"]
+                owner = nachher[0].get("manager") if nachher else None
+                wie = "vermutet: Startkader, erster Rueckkauf"
         if owner in recon and mv_at.get((nr, pid)):
             recon[owner] += mv_at[(nr, pid)]
-            recon_detail[owner].append(f"ST{nr} MVP {pid} ~{int(mv_at[(nr, pid)]):,} (rekonstruiert)")
+            recon_detail[owner].append(
+                f"ST{nr} MVP {pid} ~{int(mv_at[(nr, pid)]):,} (rekonstruiert, {wie})")
 
     login_tage = max((now.date() - season_start.date()).days + 1, 0)
     rows = []
