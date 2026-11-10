@@ -1509,21 +1509,31 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
 
     # Marktwertverlauf fuer ALLE Spieler im Pool (bis 10.11. nur die 120
     # teuersten, alle anderen hatten keine Tagesaenderung). Kickbase aendert
-    # Marktwerte nur einmal taeglich gegen 22 Uhr: der erste Volllauf danach
-    # holt alle Verlaeufe frisch (~350 Abfragen, ~2 Min), die uebrigen
-    # Volllaeufe des Tages uebernehmen sie aus dem letzten players.json -
-    # die Werte darin sind bis zum naechsten Update dieselben. Wer dort
-    # fehlt (neu im Kader), wird immer frisch geholt.
+    # Marktwerte nur einmal taeglich gegen 22 Uhr, deshalb wird ein Verlauf
+    # aus dem letzten players.json uebernommen - aber nur, wenn er
+    # nachweislich noch aktuell ist, unabhaengig von der Uhrzeit:
+    #   1. sein letzter Wert = aktueller Marktwert (teamprofile, jeder Lauf
+    #      frisch); nach einem Update weicht der fast immer ab
+    #   2. sein letzter Tag ist nicht aelter als der neueste Tag in den
+    #      Verlaeufen von Markt und Kader, die jeder Volllauf frisch holt
+    #      (faengt Spieler ab, deren Wert sich beim Update nicht aenderte)
+    # Sonst frisch holen. Laeuft ein Volllauf vor dem Kickbase-Update, holt
+    # der naechste danach also automatisch alles neu (~350 Abfragen, ~2 Min).
     prev_pool = index_by_id(prev.get("players"))
-    prev_pool_at = _ts((prev.get("players") or {}).get("fetched_at"))
-    pool_frisch = bool(prev_pool_at and prev_pool_at >= _last_mv_update(now))
+    ref_tag = max(filter(None, (_mv_end_day(p.get("mv_history") or {})
+                                for p in market_players + squad_players)),
+                  default=None)
     need = [] if light else [p for p in pool if str(p.get("i")) not in covered]
     need.sort(key=lambda p: p.get("mv") or 0, reverse=True)
     histories, uebernommen = {}, 0
     for p in need:
         pid_ = str(p.get("i"))
         alt = (prev_pool.get(pid_) or {}).get("mv_history")
-        if pool_frisch and alt:
+        alt_werte = (alt or {}).get("values") or []
+        aktuell = (alt_werte and isinstance(p.get("mv"), (int, float))
+                   and abs(alt_werte[-1] - p["mv"]) < 1
+                   and (ref_tag is None or (_mv_end_day(alt) or 0) >= ref_tag))
+        if aktuell:
             histories[pid_] = alt
             p["mv_history"] = alt
             derive_metrics(p)
@@ -1542,7 +1552,7 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
             f"(teamprofile). mv_history liegt fuer Markt- und Kaderspieler in den "
             f"jeweiligen Dateien und fuer alle {len(histories)} uebrigen "
             f"Spieler hier ({len(histories) - uebernommen} heute frisch, "
-            f"{uebernommen} seit dem letzten 22-Uhr-Update unveraendert "
+            f"{uebernommen} nachweislich aktuell aus dem letzten Lauf "
             f"uebernommen). Damit hat jeder Spieler mv_change_24h und "
             f"mv_change_7d. sdmvt ist die 7-Tage-Aenderung laut Kickbase."
         )
@@ -1879,19 +1889,12 @@ def detect_epoch(repo, token, overview, ranking_users, hist_league, kickoffs,
     return cur
 
 
-# Kickbase aktualisiert die Marktwerte einmal taeglich gegen 22 Uhr
-# deutscher Zeit. Ein Marktwertverlauf, der nach dem letzten Update geholt
-# wurde, ist bis zum naechsten Update aktuell.
-MV_UPDATE_BERLIN = (22, 15)
-
-
-def _last_mv_update(now):
-    loc = now.astimezone(BERLIN)
-    slot = loc.replace(hour=MV_UPDATE_BERLIN[0], minute=MV_UPDATE_BERLIN[1],
-                       second=0, microsecond=0)
-    if slot > loc:
-        slot -= timedelta(days=1)
-    return slot.astimezone(timezone.utc)
+def _mv_end_day(hist):
+    """Letzter Tag eines kompakten Verlaufs (Kickbase-Tageszahl) oder None."""
+    try:
+        return int(hist["from"]) + int(hist["days"]) - 1
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def load_prev(name, repo, repo_token, gist_id, gist_token):
