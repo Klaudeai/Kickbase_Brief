@@ -91,7 +91,6 @@ EVENT_FIELDS = ["event_id", "at", "type", "type_name", "manager", "player",
 MANAGER_TRANSFER_FIELDS = ["manager", "user_id", "at", "kind", "player",
                            "player_id", "price"]
 LINEUP_FIELDS = ["nr", "manager", "user_id", "matchday_points", "player_ids"]
-UNIVERSE_MAX = 120        # extra players fetched beyond market + own squad
 
 # TRANSFER_BACKFILL=1 raises both of these for one manual run, so the
 # persistent history_transfers.csv can be seeded as far back as Kickbase's
@@ -1488,6 +1487,7 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
     covered = {str(p.get("i")) for p in market_players} | {
         str(p.get("i")) for p in squad_players
     }
+    covered_recs = {str(p.get("i")): p for p in market_players + squad_players}
     for tid, tname in ({} if light else team_names).items():
         prof = try_get(f"/competitions/{cpi}/teams/{tid}/teamprofile", "team squad")
         for p in ((prof or {}).get("it") or []):
@@ -1497,16 +1497,48 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
             if owner_by_pid.get(pid_):
                 rec["owner_name"] = owner_by_pid[pid_]
             rec["on_market"] = pid_ in {str(x.get("i")) for x in market_players}
+            # Markt- und Kaderspieler haben ihren Verlauf in market/squad.json;
+            # die Aenderungswerte hier mitfuehren, damit players.json fuer
+            # jeden Spieler vollstaendig ist
+            src = covered_recs.get(pid_) or {}
+            for k in ("mv_change_24h", "mv_change_24h_pct", "mv_change_7d",
+                      "mv_change_7d_pct", "mv_change_period", "mv_change_period_pct"):
+                if k in src:
+                    rec[k] = src[k]
             pool.append(rec)
 
-    # Market value history is the single most useful field, but 450 extra
-    # calls would bloat runtime and file size. Fetch it for the players that
-    # are not already covered elsewhere, prioritised by market value.
+    # Marktwertverlauf fuer ALLE Spieler im Pool (bis 10.11. nur die 120
+    # teuersten, alle anderen hatten keine Tagesaenderung). Kickbase aendert
+    # Marktwerte nur einmal taeglich gegen 22 Uhr, deshalb wird ein Verlauf
+    # aus dem letzten players.json uebernommen - aber nur, wenn er
+    # nachweislich noch aktuell ist, unabhaengig von der Uhrzeit:
+    #   1. sein letzter Wert = aktueller Marktwert (teamprofile, jeder Lauf
+    #      frisch); nach einem Update weicht der fast immer ab
+    #   2. sein letzter Tag ist nicht aelter als der neueste Tag in den
+    #      Verlaeufen von Markt und Kader, die jeder Volllauf frisch holt
+    #      (faengt Spieler ab, deren Wert sich beim Update nicht aenderte)
+    # Sonst frisch holen. Laeuft ein Volllauf vor dem Kickbase-Update, holt
+    # der naechste danach also automatisch alles neu (~350 Abfragen, ~2 Min).
+    prev_pool = index_by_id(prev.get("players"))
+    ref_tag = max(filter(None, (_mv_end_day(p.get("mv_history") or {})
+                                for p in market_players + squad_players)),
+                  default=None)
     need = [] if light else [p for p in pool if str(p.get("i")) not in covered]
     need.sort(key=lambda p: p.get("mv") or 0, reverse=True)
-    histories = {}
-    for p in need[:UNIVERSE_MAX]:
+    histories, uebernommen = {}, 0
+    for p in need:
         pid_ = str(p.get("i"))
+        alt = (prev_pool.get(pid_) or {}).get("mv_history")
+        alt_werte = (alt or {}).get("values") or []
+        aktuell = (alt_werte and isinstance(p.get("mv"), (int, float))
+                   and abs(alt_werte[-1] - p["mv"]) < 1
+                   and (ref_tag is None or (_mv_end_day(alt) or 0) >= ref_tag))
+        if aktuell:
+            histories[pid_] = alt
+            p["mv_history"] = alt
+            derive_metrics(p)
+            uebernommen += 1
+            continue
         h = try_get(f"/leagues/{lid}/players/{pid_}/marketvalue/92", "pool mv")
         compact = compact_mv_history(h, MV_HISTORY_DAYS) if h else None
         if compact:
@@ -1518,8 +1550,11 @@ def collect(league_entry, me_user, state=None, mode="full", prev=None,
         league["player_pool_note"] = (
             f"{len(pool)} Spieler aus allen {len(team_names)} Vereinskadern "
             f"(teamprofile). mv_history liegt fuer Markt- und Kaderspieler in den "
-            f"jeweiligen Dateien und zusaetzlich fuer die {len(histories)} "
-            f"wertvollsten uebrigen Spieler hier."
+            f"jeweiligen Dateien und fuer alle {len(histories)} uebrigen "
+            f"Spieler hier ({len(histories) - uebernommen} heute frisch, "
+            f"{uebernommen} nachweislich aktuell aus dem letzten Lauf "
+            f"uebernommen). Damit hat jeder Spieler mv_change_24h und "
+            f"mv_change_7d. sdmvt ist die 7-Tage-Aenderung laut Kickbase."
         )
 
     league["rivals_budget_note"] = (
@@ -1852,6 +1887,14 @@ def detect_epoch(repo, token, overview, ranking_users, hist_league, kickoffs,
     if repo and token and marker != alt_marker:
         put_file(repo, token, EPOCH_MARKER, json.dumps(marker, indent=1))
     return cur
+
+
+def _mv_end_day(hist):
+    """Letzter Tag eines kompakten Verlaufs (Kickbase-Tageszahl) oder None."""
+    try:
+        return int(hist["from"]) + int(hist["days"]) - 1
+    except (KeyError, TypeError, ValueError):
+        return None
 
 
 def load_prev(name, repo, repo_token, gist_id, gist_token):
@@ -2898,6 +2941,13 @@ def main():
                 "der Rest des Laufs wird normal veroeffentlicht."
             )
             print(f"  ACHTUNG: {skip_reason}")
+
+    if mode == "full":
+        # Marktwertverlaeufe des Pools: nach dem 22-Uhr-Update einmal frisch,
+        # sonst aus dem letzten players.json (siehe collect)
+        prev_players, _ = load_prev("players.json", data_repo, data_token,
+                                    gist_id, gist_token)
+        prev = {"players": prev_players}
 
     me_user = login(email, password)
     league_entry = find_league(league_name)
