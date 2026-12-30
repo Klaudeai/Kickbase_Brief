@@ -403,7 +403,7 @@ pre.raw{background:var(--surface-2);border:1px solid var(--line);border-radius:v
    (nur GET). Planungen sind Szenarien im Browser, optional per GitHub-
    Gist zwischen Geraeten synchronisiert.
    ================================================================ */
-const BUILD="2026-10-30-proxy";
+const BUILD="2026-12-30-neustart";
 const QS=new URLSearchParams(location.search);
 const LOCAL=/^(localhost|127\.0\.0\.1)$/.test(location.hostname);
 /* Testmodus nur lokal: ?mock=1 liest aus einem lokalen Nachbau der API. */
@@ -2098,7 +2098,9 @@ function pastKickoffs(){
   return out.sort((a,b)=>a.t-b.t);
 }
 function leagueStart(){
-  const o=LS.get("ligaStart."+S.league.id,null); if(o) return Date.parse(o);
+  const o=LS.get("ligaStart."+S.league.id,null), ot=o?Date.parse(o):NaN;
+  /* Eine von Hand gesetzte Startzeit gilt nur bis zum naechsten Neustart der Liga. */
+  if(!isNaN(ot)&&(!S.seasonStart||ot>=S.seasonStart)) return ot;
   if(S.seasonStart) return S.seasonStart;
   if(!S.transfers) return null;
   let min=null; Object.values(S.transfers).forEach(m=>m.items.forEach(x=>{ const t=Date.parse(x.dt); if(!isNaN(t)&&(min==null||t<min)) min=t; }));
@@ -2110,6 +2112,45 @@ function leagueStart(){
    Spieltagspunkte, Spieltagssieg und Siege in der Saison, Saisonpunkte,
    bester Starter, MVP, Tormaschine. Transferkoenig siehe transferKing(). */
 const PAY_DELAY=3*864e5, START_TOTAL=150e6;
+/* Startbudget = 150 Mio minus Marktwert des zugelosten Kaders. Am Neustart
+   der Liga am 30.12.2026 auf den Euro bestaetigt: 150 Mio - 99.338.242 =
+   50.661.758 (Kais Konto). Zugelost = jetzt im Kader und seit dem Start nicht
+   gekauft, oder seit dem Start verkauft, ohne vorher gekauft zu sein.
+   Marktwert: letzter Tageswert vor dem Start (Kickbase rechnet erst abends neu). */
+function manualStart(){ const o=LS.get("startBudget2."+S.league.id,null); return o&&o.t0===leagueStart()?o.v:null; }
+function startOf(uid){
+  const m=manualStart(); if(m!=null) return m;
+  const c=S.starts&&S.starts.by[String(uid)];
+  return c?c.v:(S.leagueBudget||50e6);
+}
+function midSeasonRestart(){ const t0=leagueStart(); return !!t0&&S.matchdays.some(md=>md.it.some(m=>Date.parse(m.dt)<t0)); }
+async function loadStartBudgets(){
+  const t0=leagueStart(); if(!t0||!S.transfers||!S.mgrSquads||S.startsLoading) return;
+  const key="starts."+S.league.id, c=LS.get(key,null);
+  if(c&&c.t0===t0&&S.ranking.every(u=>c.by[String(u.i)])){ S.starts=c; S._be=null; return; }
+  S.startsLoading=true;
+  const d0=dayNum(t0), by=(c&&c.t0===t0)?c.by:{};
+  for(const u of S.ranking){
+    const uid=String(u.i); if(by[uid]) continue;
+    const tr=S.transfers[uid]; if(!tr||tr.complete===false) continue;
+    const first={}; tr.items.slice().sort((a,b)=>Date.parse(a.dt)-Date.parse(b.dt)).forEach(x=>{ if(!(x.pid in first)) first[x.pid]=x.tty; });
+    const sq=S.mgrSquads[uid]||[], ids={};
+    sq.forEach(p=>{ if(first[p.id]!==1) ids[p.id]=p.mv||0; });
+    Object.keys(first).forEach(pid=>{ if(first[pid]===2&&!(pid in ids)) ids[pid]=(find(pid)||{}).mv||0; });
+    let sum=0, guess=0;
+    for(const pid of Object.keys(ids)){
+      const h=await mvHistory(pid); let v=null;
+      (h||[]).forEach(x=>{ if(x.t<=d0-1) v=x.v; });
+      if(v==null) (h||[]).forEach(x=>{ if(v==null&&x.t>=d0) v=x.v; });
+      if(v==null){ v=ids[pid]; guess++; }
+      sum+=v;
+    }
+    const n=Object.keys(ids).length;
+    if(n) by[uid]={v:START_TOTAL-sum,kw:sum,n:n,guess:guess};
+  }
+  S.starts={t0:t0,by:by}; LS.set(key,S.starts); S.startsLoading=false; S._be=null;
+  if(tab==="liga") render();
+}
 const SEASON_PTS=[[1000,1e5],[5000,25e4],[15000,5e5],[30000,1e6],[40000,2e6]];
 const MDW_SEASON=[[3,5e5],[5,1e6],[10,1.5e6],[25,2e6]];
 const TRANSFER_KING=[[1,1e5],[50,25e4],[250,5e5],[500,1e6],[1000,2e6]];
@@ -2169,19 +2210,22 @@ function goalMachine(u,day){
   return mx>0&&sums[u.n]===mx?25e4:0;
 }
 function payouts(u,t,t0){
-  const kos=pastKickoffs(); let sum=0, sp=0, wins=0;
+  /* Nach einem Neustart mitten in der Saison ist offen, ob die Erfolge "einmal
+     je Saison" (Saisonpunkte, Siege in der Saison) neu zaehlen: vorerst nicht. */
+  const kos=pastKickoffs(), restart=midSeasonRestart(); let sum=0, sp=0, wins=0;
   kos.forEach((k,i)=>{ if((t0&&k.t<t0)||k.t+PAY_DELAY>t) return;
     const last=i===kos.length-1, p=mdPoints(u,k.day,last); if(p==null) return;
     const b=mdBonus(p), won=mdWinner(k.day,last)===String(u.i), sp0=sp;
     sp+=p; if(won) wins++;
     sum+=p*1000+(b?b.v:0)+(won?1e6:0)+playerAch(u,k.day)+goalMachine(u,k.day);
-    SEASON_PTS.forEach(x=>{ if(sp0<x[0]&&sp>=x[0]) sum+=x[1]; });
-    if(won) MDW_SEASON.forEach(x=>{ if(wins===x[0]) sum+=x[1]; }); });
+    if(!restart){ SEASON_PTS.forEach(x=>{ if(sp0<x[0]&&sp>=x[0]) sum+=x[1]; });
+      if(won) MDW_SEASON.forEach(x=>{ if(wins===x[0]) sum+=x[1]; }); } });
   return sum;
 }
 /* Transferkoenig je Saison: 1. Transfer 100 Tsd, 50 Transfers 250 Tsd,
    250 / 500 / 1000 Transfers 0,5 / 1 / 2 Mio (Kaeufe und Verkaeufe). */
 function transferKing(uid,t){
+  if(midSeasonRestart()) return 0;
   const n=((S.transfers||{})[uid]||{items:[]}).items.filter(x=>Date.parse(x.dt)<t).length;
   return TRANSFER_KING.reduce((a,x)=>a+(n>=x[0]?x[1]:0),0);
 }
@@ -2232,10 +2276,11 @@ async function loadGoals(){
    ab dem ersten Anpfiff mit Teamwert ueber der Schwelle. */
 const TV_ACH=[[250e6,1e6],[350e6,2e6]];
 function tvBonus(u,t){
-  const kos=pastKickoffs(); let sum=0;
+  const kos=pastKickoffs(), t0=leagueStart(); let sum=0;
   TV_ACH.forEach(a=>{ const k=kos.find((k,i)=>{ const h=S.lhist&&S.lhist.by[u.n]&&S.lhist.by[u.n][k.day];
       const tv=h&&h.tv?h.tv:(i===kos.length-1?num(u.tv):0); return tv>=a[0]; });
-    if(k&&k.t<t) sum+=a[1]; });
+    /* Gibt es nur einmal je Liga: vor einem Neustart schon erreicht = nie wieder. */
+    if(k&&k.t<t&&(!t0||k.t>=t0)) sum+=a[1]; });
   return sum;
 }
 /* Haendchen-Boni laut Kickbase-Hilfe nur ueber den Transfermarkt: Kauf vom
@@ -2314,18 +2359,18 @@ function autoSales(){
   });
   return S._as=list;
 }
-function autoSaleIncome(u,t){ return autoSales().filter(a=>a.seller===u.n&&a.t<t).reduce((x,a)=>x+a.trp,0); }
+function autoSaleIncome(u,t){ const t0=leagueStart(); return autoSales().filter(a=>a.seller===u.n&&a.t<t&&(!t0||a.t>=t0)).reduce((x,a)=>x+a.trp,0); }
 function budgetEstimates(){
   if(!S.transfers) return null;
   if(S._be) return S._be;
-  const start=LS.get("startBudget."+S.league.id,S.leagueBudget||50e6), t0=leagueStart();
+  const t0=leagueStart(); if(!S.starts||S.starts.t0!==t0) loadStartBudgets();
   const kos=pastKickoffs().filter(k=>!t0||k.t>t0);
   const me=String(S.user&&S.user.id);
   const raw=(uid,t)=>{ const it=(S.transfers[uid]||{items:[]}).items.filter(x=>Date.parse(x.dt)<t);
     const days=t0?Math.max(0,Math.floor((t-t0)/864e5)):0;
     const mds=cal("mdBonus")?pastKickoffs().filter(k=>k.t<t&&(!t0||k.t>t0)).length:0;
     const u=S.ranking.find(x=>String(x.i)===String(uid));
-    return start+(u?payouts(u,t,t0)+tvBonus(u,t)+autoSaleIncome(u,t):0)+handBoni(uid,t)+transferKing(uid,t)+it.filter(x=>x.tty===2).reduce((a,x)=>a+x.trp,0)-it.filter(x=>x.tty===1).reduce((a,x)=>a+x.trp,0)+days*LOGIN_BONUS+mds*cal("mdBonus"); };
+    return startOf(uid)+(u?payouts(u,t,t0)+tvBonus(u,t)+autoSaleIncome(u,t):0)+handBoni(uid,t)+transferKing(uid,t)+it.filter(x=>x.tty===2).reduce((a,x)=>a+x.trp,0)-it.filter(x=>x.tty===1).reduce((a,x)=>a+x.trp,0)+days*LOGIN_BONUS+mds*cal("mdBonus"); };
   const rows=S.ranking.map(u=>{
     const uid=String(u.i);
     let worst=null; kos.forEach(k=>{ const v=raw(uid,k.t); if(worst==null||v<worst.v) worst={v:v,day:k.day}; });
@@ -2349,7 +2394,7 @@ function budgetEstimates(){
     if(myW&&w>myW*1.3) why.push("Konto plus Kader "+mio(w)+" liegt weit über deinem ("+mio(myW)+")");
     if(r.worst&&r.worst.v<-1e6) why.push("laut Rechnung zum Anpfiff Spieltag "+r.worst.day+" im Minus ("+mio(r.worst.v)+"): entweder fehlen Daten oder er hatte wirklich ein Minus");
     r.susp=why; });
-  return S._be={rows:rows,start:start,t0:t0,kos:kos,myGap:mine?budgetNow()-(mine.raw+mine.fix):null};
+  return S._be={rows:rows,start:startOf(me),t0:t0,kos:kos,myGap:mine?budgetNow()-(mine.raw+mine.fix):null};
 }
 let ligaView=LS.get("ligaView2","uebersicht");
 RENDER.liga=function(root){
@@ -2450,7 +2495,7 @@ function tableCard(users){
   card.appendChild(tb);
   $$("[data-u]",tb).forEach(tr=>tr.onclick=()=>managerSheet(tr.dataset.u));
   card.appendChild(el("div","bd tiny faint",'Abstand: bei dir zum Ersten, bei den anderen zu dir. Kader 24h: Marktwertänderung des ganzen Kaders am letzten Tag. '+
-    (est?"Konto: Startbudget "+mio(est.start)+" (Liga-Einstellung) plus Verkäufe minus Käufe dieser Saison, MVP-Auto-Verkäufe, Login-Bonus, Spieltagsauszahlung (Punkte × 1.000 €) und alle Erfolge aus Kickbases Liste: Spieltagspunkte, Spieltagssiege, Saisonpunkte, bester Starter, MVP, Tormaschine, Transferkönig, Teamwert 250 Mio, Händchen. Bei dir trifft die Rechnung das echte Konto auf etwa 0,2 Mio. Ein „?“ heißt: laut Rechnung war er an einem der "+est.kos.length+" vergangenen Anpfiffe im Minus. Teamwert-Stufen unter 250 Mio fehlen, weil die meisten sie aus früheren Saisons schon haben."+(S.smvLoading?" Startkader-Marktwerte laden …":"")+" "+
+    (est?"Konto: Startbudget je Manager = 150 Mio minus Marktwert seines zugelosten Kaders"+(est.t0?" (Ligastart "+new Date(est.t0).toLocaleDateString("de-DE",{day:"2-digit",month:"2-digit"})+(S.startsLoading?", wird noch berechnet":"")+")":"")+", plus Verkäufe minus Käufe seitdem, MVP-Auto-Verkäufe, Login-Bonus, Spieltagsauszahlung (Punkte × 1.000 €) und alle Erfolge aus Kickbases Liste: Spieltagspunkte, Spieltagssiege, Saisonpunkte, bester Starter, MVP, Tormaschine, Transferkönig, Teamwert 250 Mio, Händchen. Bei dir trifft die Rechnung das echte Konto auf etwa 0,2 Mio. Ein „?“ heißt: laut Rechnung war er an einem der "+est.kos.length+" vergangenen Anpfiffe im Minus. Teamwert-Stufen unter 250 Mio fehlen, weil die meisten sie aus früheren Saisons schon haben."+(S.smvLoading?" Startkader-Marktwerte laden …":"")+" "+
       (est.myGap!=null?"Bei dir liegt die Formel "+mio(-est.myGap,true)+" neben deinem echten Konto. ":"")+'<button class="btn sm ghost" id="estCfg">Startwerte anpassen</button>':"Transfers laden …")));
   const cfg=$("#estCfg",card); if(cfg) cfg.onclick=()=>estimateSheet(est);
   return card;
@@ -2510,10 +2555,13 @@ function profilesCard(users){
 function estimateSheet(est){
   openSheet(sh=>{
     sh.innerHTML='<div class="shd"><h3>Schätzung der Kontostände</h3><span class="grow"></span><button class="btn ghost icon" data-x aria-label="Schließen">'+ic("x")+"</button></div>"+
+      '<div class="small muted" style="margin-bottom:8px">Normal rechnet die App das Startbudget je Manager selbst: 150 Mio minus Marktwert seines zugelosten Kaders. Ein Wert hier gilt für alle und nur bis zum nächsten Neustart der Liga.</div>'+
       '<label class="small muted">Startbudget in Mio</label><input id="esB" inputmode="decimal" value="'+amountInput(est.start)+'" style="width:100%;margin:4px 0 10px">'+
       '<label class="small muted">Ligastart (für den Login-Bonus)</label><input id="esD" type="date" value="'+(est.t0?new Date(est.t0).toISOString().slice(0,10):"")+'" style="width:100%;margin:4px 0 10px">'+
       '<button class="btn pri" id="esS">Übernehmen</button>';
-    $("#esS",sh).onclick=()=>{ const b=parseAmount($("#esB",sh).value); if(b) LS.set("startBudget."+S.league.id,b); const d=$("#esD",sh).value; if(d) LS.set("ligaStart."+S.league.id,d+"T00:00:00"); closeSheet(); render(); };
+    $("#esS",sh).onclick=()=>{ const b=parseAmount($("#esB",sh).value), d=$("#esD",sh).value;
+      if(d&&(!est.t0||d!==new Date(est.t0).toISOString().slice(0,10))) LS.set("ligaStart."+S.league.id,d+"T00:00:00");
+      if(b&&Math.abs(b-est.start)>1) LS.set("startBudget2."+S.league.id,{v:b,t0:leagueStart()}); S._be=null; closeSheet(); render(); };
   });
 }
 function managerSheet(uid){
@@ -2642,6 +2690,13 @@ function gegnerView(root){
   colL.appendChild(gSellsCard(u,c));
   colL.appendChild(gSquadCard(u,c));
 }
+function startTxt(uid){
+  const st=S.starts&&S.starts.by[String(uid)], t0=leagueStart();
+  return "Konto: Startbudget "+mio(startOf(uid))+(manualStart()!=null?" (von Hand)":st?" (150 Mio minus zugeloster Kader "+mio(st.kw)+(st.guess?", "+st.guess+" Marktwerte geschätzt":"")+")":" (wird noch berechnet, solange "+mio(S.leagueBudget||50e6)+")")+
+    (t0?" seit dem Ligastart am "+new Date(t0).toLocaleDateString("de-DE",{day:"2-digit",month:"2-digit"}):"")+", plus Verkäufe minus Käufe seitdem, MVP-Auto-Verkäufe, Login-Bonus, Spieltagsauszahlung (Punkte × 1.000 €) und Erfolge aus Kickbases Liste."+
+    (midSeasonRestart()?" Nach dem Neustart mitten in der Saison zählen die Erfolge „einmal je Saison“ (Transferkönig, Saisonpunkte, Saisonsiege) vorerst nicht.":"")+
+    " Teamwert-Bonus nur, wenn die Schwelle vor dem Start nie erreicht war.";
+}
 function gCalcCard(u,c){
   const card=el("div","card");
   card.innerHTML='<div class="hd"><h2>Rechnung</h2><span class="end small muted">'+esc(S.kickoffSrc)+(S.kickoff?" · "+fmtWhen(S.kickoff):"")+"</span></div>";
@@ -2658,7 +2713,7 @@ function gCalcCard(u,c){
     '<div class="l tot"><span>Stand zum Anpfiff</span><span class="'+(ok?"good":"bad")+'">'+(c.atKick!=null?mio(c.atKick):"…")+"</span></div>"+
     '<div class="l"><span class="k">Teamwert zum Anpfiff</span><span>'+mio(c.tv)+(c.mode!=="aktuell"?' <span class="'+(c.tv>=c.tvNow?"good":"bad")+' small">'+mio(c.tv-c.tvNow,true)+"</span>":"")+"</span></div>"+
     '<div class="l"><span class="k">Max. Einzelgebot (mit Kredit)</span><span>'+(c.maxBid!=null?mio(c.maxBid):"…")+"</span></div>"+
-    '<div class="tiny faint">Konto: Startbudget '+mio(LS.get("startBudget."+S.league.id,S.leagueBudget||50e6))+" (Liga-Einstellung) plus Verkäufe minus Käufe dieser Saison, MVP-Auto-Verkäufe, Login-Bonus, Spieltagsauszahlung (Punkte × 1.000 €) und alle Erfolge aus Kickbases Liste. Teamwert-Stufen unter 250 Mio fehlen, weil die meisten sie aus früheren Saisons schon haben. Verkauf an Kickbase zum Marktwert der gewählten Sicht.</div>";
+    '<div class="tiny faint">'+startTxt(c.r?c.r.u.i:"")+" Verkauf an Kickbase zum Marktwert der gewählten Sicht.</div>";
   card.appendChild(bd);
   return card;
 }
@@ -3163,7 +3218,7 @@ function backtestBids(){
 /* Kontoformel gegen dein echtes Konto zu jedem archivierten Spieltag. */
 function backtestBudget(){
   if(!S.lhist||!S.myTransfers) return null;
-  const start=LS.get("startBudget."+S.league.id,S.leagueBudget||50e6);
+  const start=startOf(S.user&&S.user.id);
   const t0=leagueStart()||Math.min.apply(null,S.myTransfers.map(x=>x.t));
   const me=S.ranking.find(u=>String(u.i)===String(S.user&&S.user.id)); if(!me) return null;
   const rowsRaw=[]; 
